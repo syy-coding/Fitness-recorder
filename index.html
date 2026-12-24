@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="auto">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="轻卡记">
+  <meta name="theme-color" content="#10b981">
+  <meta name="format-detection" content="telephone=no">
+  <meta name="description" content="轻卡记 · iOS 离线优先的每日卡路里记录、拍照识别与体重动态目标追踪应用">
+  <title>轻卡记 · 离线卡路里追踪</title>
+  <link rel="apple-touch-icon" sizes="180x180" href="./icons/icon-180.png">
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg">
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="stylesheet" href="./css/styles.css">
+  <link rel="stylesheet" href="./css/views.css">
+</head>
+<body>
+  <div id="app-shell" class="app-shell">
+    <header id="app-header" class="app-header">
+      <div class="header-left">
+        <h1 id="header-title" class="header-title">今日概览</h1>
+        <p id="header-subtitle" class="header-subtitle"></p>
+      </div>
+      <div id="header-status-pill" class="status-pill" title="离线存储状态">本地已保护</div>
+    </header>
+
+    <div id="offline-banner" class="offline-banner hidden" role="status">当前处于离线模式 · 所有记录已安全保存至本机</div>
+
+    <main id="app-main" class="app-main">
+      <section id="view-today" class="view-panel active" data-view="today" aria-label="今日摄入"></section>
+      <section id="view-photo" class="view-panel" data-view="photo" aria-label="拍照分析"></section>
+      <section id="view-weight" class="view-panel" data-view="weight" aria-label="体重与目标"></section>
+      <section id="view-settings" class="view-panel" data-view="settings" aria-label="设置与备份"></section>
+    </main>
+
+    <nav id="bottom-nav" class="bottom-nav" aria-label="主导航">
+      <button type="button" class="tab-btn active" data-tab="today" aria-current="page">
+        <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 3a9 9 0 1 0 9 9" />
+          <path d="M12 7.5c.8 1.6 3.5 3.4 3.5 6.3a3.5 3.5 0 1 1-7 0c0-1.6.8-3 1.8-4.1.1 1 .6 1.7 1.3 2 .1-1.6.1-2.8.4-4.2z" />
+        </svg>
+        <span class="tab-label">今日</span>
+      </button>
+      <button type="button" class="tab-btn" data-tab="photo">
+        <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4 8.5A2.5 2.5 0 0 1 6.5 6h1.9l1.2-1.8A1.5 1.5 0 0 1 10.8 3.5h2.4a1.5 1.5 0 0 1 1.2.7L15.6 6h1.9A2.5 2.5 0 0 1 20 8.5v8.5a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 17V8.5z" />
+          <circle cx="12" cy="12.5" r="3.25" />
+        </svg>
+        <span class="tab-label">拍照识别</span>
+      </button>
+      <button type="button" class="tab-btn" data-tab="weight">
+        <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 17l5.5-5.5 4 4L21 7" />
+          <path d="M15 7h6v6" />
+        </svg>
+        <span class="tab-label">体重目标</span>
+      </button>
+      <button type="button" class="tab-btn" data-tab="settings">
+        <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 3l7 3v5.5c0 4.6-3 8.1-7 9.5-4-1.4-7-4.9-7-9.5V6l7-3z" />
+          <path d="M9.5 12.2l1.8 1.8 3.5-3.8" />
+        </svg>
+        <span class="tab-label">数据设置</span>
+      </button>
+    </nav>
+  </div>
+
+  <div id="modal-root" class="modal-root hidden" aria-hidden="true"></div>
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

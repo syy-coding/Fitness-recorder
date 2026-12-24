@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="icon" type="image/svg+xml" href="../icons/icon.svg" />
+  <title>轻卡记 · 核心引擎单元测试</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f4f6f8;
+      --card: #ffffff;
+      --text: #0f172a;
+      --muted: #64748b;
+      --border: #e2e8f0;
+      --pass-bg: #ecfdf5;
+      --pass-fg: #047857;
+      --fail-bg: #fef2f2;
+      --fail-fg: #b91c1c;
+      --accent: #10b981;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1120;
+        --card: #111827;
+        --text: #f8fafc;
+        --muted: #94a3b8;
+        --border: #1e293b;
+        --pass-bg: rgba(16, 185, 129, 0.16);
+        --pass-fg: #34d399;
+        --fail-bg: rgba(239, 68, 68, 0.18);
+        --fail-fg: #f87171;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px 16px 48px;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .container {
+      max-width: 900px;
+      margin: 0 auto;
+    }
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 22px;
+      font-weight: 700;
+    }
+    .subtitle {
+      margin: 4px 0 0;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .btn {
+      appearance: none;
+      border: none;
+      border-radius: 10px;
+      padding: 10px 16px;
+      background: var(--accent);
+      color: #ffffff;
+      font-weight: 600;
+      font-size: 14px;
+      cursor: pointer;
+    }
+    .btn:active { opacity: 0.85; }
+    .summary {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    .stat-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px 16px;
+    }
+    .stat-label {
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .stat-val {
+      font-size: 26px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      margin-top: 2px;
+    }
+    .stat-pass { color: var(--pass-fg); }
+    .stat-fail { color: var(--fail-fg); }
+    .table-wrap {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      overflow-x: auto;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 14px;
+    }
+    th, td {
+      text-align: left;
+      padding: 11px 14px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th {
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      font-weight: 600;
+    }
+    tr:last-child td { border-bottom: none; }
+    .pill {
+      display: inline-block;
+      padding: 2px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .pill-pass { background: var(--pass-bg); color: var(--pass-fg); }
+    .pill-fail { background: var(--fail-bg); color: var(--fail-fg); }
+    .error-msg {
+      margin-top: 4px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      color: var(--fail-fg);
+      word-break: break-word;
+    }
+    .num { font-variant-numeric: tabular-nums; color: var(--muted); white-space: nowrap; }
+    .notice {
+      margin-top: 14px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <div>
+        <h1>轻卡记 · 核心引擎单元测试</h1>
+        <p class="subtitle">覆盖 calculator.js / food-db.js / storage.js（IndexedDB + LocalStorage 镜像容灾 + 备份导入导出）</p>
+      </div>
+      <button id="rerun-btn" class="btn" type="button">重新运行测试</button>
+    </div>
+
+    <div class="summary">
+      <div class="stat-card">
+        <div class="stat-label">总计用例 (Total)</div>
+        <div id="stat-total" class="stat-val">--</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">通过 (Passed)</div>
+        <div id="stat-passed" class="stat-val stat-pass">--</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">失败 (Failed)</div>
+        <div id="stat-failed" class="stat-val stat-fail">--</div>
+      </div>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>状态</th>
+            <th>模块</th>
+            <th>测试用例</th>
+            <th>耗时</th>
+          </tr>
+        </thead>
+        <tbody id="results-body">
+          <tr><td colspan="4" style="color: var(--muted);">正在运行测试...</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="notice">结果已写入 <code>window.__TEST_RESULTS__</code>（提示：请在本地 HTTP 服务下打开，如 <code>python3 -m http.server 8080</code>，以支持原生 ES Modules）。</p>
+  </div>
+
+  <script type="module">
+    import { runAllTests } from './core-tests.js';
+
+    function escapeHtml(str) {
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    async function execute() {
+      const tbody = document.getElementById('results-body');
+      tbody.innerHTML = '<tr><td colspan="4" style="color: var(--muted);">正在执行...</td></tr>';
+
+      const results = await runAllTests();
+      document.getElementById('stat-total').textContent = String(results.total);
+      document.getElementById('stat-passed').textContent = String(results.passed);
+      document.getElementById('stat-failed').textContent = String(results.failed);
+
+      tbody.innerHTML = results.details
+        .map((item) => {
+          const pillClass = item.status === 'PASS' ? 'pill-pass' : 'pill-fail';
+          const errHtml = item.error ? `<div class="error-msg">${escapeHtml(item.error)}</div>` : '';
+          return `
+            <tr>
+              <td><span class="pill ${pillClass}">${item.status}</span></td>
+              <td>${escapeHtml(item.group)}</td>
+              <td>${escapeHtml(item.name)}${errHtml}</td>
+              <td class="num">${item.durationMs} ms</td>
+            </tr>
+          `;
+        })
+        .join('');
+    }
+
+    document.getElementById('rerun-btn').addEventListener('click', execute);
+    execute();
+  </script>
+</body>
+</html>
