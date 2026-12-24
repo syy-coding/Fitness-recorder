@@ -665,6 +665,45 @@ test('Storage', 'compressImageFile resizes large image to JPEG within maxDim', a
   assert(compressed.base64.length > 50 && compressed.sizeBytes > 0, 'non-empty base64');
 });
 
+test('Storage', 'compressImageFile clamps maxDim>=64, falls back cleanly & rejects invalid files', async () => {
+  const smallBlob = await createSyntheticImageBlob(100, 80);
+
+  // maxDim < 64 safely clamped to 64
+  const clamped = await compressImageFile(smallBlob, 20, 0.72);
+  assertEqual(clamped.width, 64, 'maxDim clamped to >= 64');
+  assertEqual(clamped.height, 51, 'height proportional to clamped width');
+
+  // Does not upscale smaller images
+  const unscaled = await compressImageFile(smallBlob, 800, 0.72);
+  assertEqual(unscaled.width, 100, 'no upscaling');
+  assertEqual(unscaled.height, 80, 'no upscaling height');
+
+  // Fallback path when createImageBitmap fails (e.g. unsupported format or older WebKit)
+  const origCIB = globalThis.createImageBitmap;
+  try {
+    globalThis.createImageBitmap = () => Promise.reject(new Error('Simulated bitmap error'));
+    const fallbackRes = await compressImageFile(smallBlob, 800, 0.72);
+    assertEqual(fallbackRes.width, 100, 'URL/FileReader fallback decoded image');
+    assert(fallbackRes.dataUrl.startsWith('data:image/jpeg;base64,'), 'fallback produces valid JPEG');
+  } finally {
+    globalThis.createImageBitmap = origCIB;
+  }
+
+  // Rejects empty, non-image, and corrupt files with clear Chinese errors
+  await assertRejects(
+    () => compressImageFile(new Blob([], { type: 'image/jpeg' })),
+    'rejects empty image blob'
+  );
+  await assertRejects(
+    () => compressImageFile(new Blob(['hello world'], { type: 'text/plain' })),
+    'rejects non-image MIME'
+  );
+  await assertRejects(
+    () => compressImageFile(new Blob([new Uint8Array([0, 1, 2, 3, 4, 5])], { type: 'image/jpeg' })),
+    'rejects corrupt image bytes'
+  );
+});
+
 test('Storage', 'clearAllData wipes IndexedDB and localStorage mirror cleanly', async () => {
   await clearAllData();
   assertEqual(localStorage.getItem('calorietrack_mirror_v1'), null);

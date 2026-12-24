@@ -7,6 +7,7 @@ import {
   compressImageFile,
   getMealsByDate,
   getDailyTarget,
+  saveProfile,
 } from '../storage.js';
 import {
   formatDateLocal,
@@ -21,22 +22,53 @@ import {
 import {
   analyzeMealPhoto,
   analyzePhotoOffline,
+  listAvailableModels,
+  AI_PROVIDER_PRESETS,
+  OFFLINE_MEAL_PRESETS,
+  buildOfflinePresetItems,
 } from '../photo-analyzer.js';
 
 let itemUidCounter = 1;
+
+const PORTION_OPTIONS = [
+  { val: 0.7, label: '小份 0.7×' },
+  { val: 1, label: '标准 1×' },
+  { val: 1.35, label: '大份 1.35×' },
+];
+
+const OIL_OPTIONS = [
+  { val: 'light', label: '清淡少油' },
+  { val: 'normal', label: '家常适中' },
+  { val: 'heavy', label: '重油重酱' },
+];
 
 const photoState = {
   mealType: null,
   image: null, // { dataUrl, base64, mimeType, width, height, sizeBytes }
   analyzing: false,
   compressing: false,
+  fetchingModels: false,
+  showModelSwitcher: false,
   result: null,
   items: [],
   mergeAsSingle: true,
   activePendingId: null,
   showInlineSearch: false,
   searchQuery: '',
+  // Offline instant estimator state
+  offlinePresetId: 'rice_box',
+  portionMultiplier: 1,
+  oilLevel: 'normal',
+  // Inline Free AI quick-setup state
+  showQuickAiSetup: false,
+  quickAiPresetId: '',
+  quickAiKeyDraft: '',
 };
+
+function makeModelsScopeKey(provider, baseUrl = '') {
+  if (provider !== 'openai_compat') return 'gemini';
+  return `openai_compat:${String(baseUrl || '').trim().replace(/\/+$/, '').toLowerCase()}`;
+}
 
 function numOrZero(val) {
   const n = Number(val);
@@ -44,7 +76,7 @@ function numOrZero(val) {
 }
 
 function makeDraftItem(raw, foodRef = null) {
-  const item = {
+  return {
     _uid: `pi_${itemUidCounter++}`,
     name: String(raw.name || '').trim() || '未命名食物',
     grams: Math.max(0, Math.round(numOrZero(raw.grams) || 100)),
@@ -62,7 +94,6 @@ function makeDraftItem(raw, foodRef = null) {
         }
       : null,
   };
-  return item;
 }
 
 function computeItemsTotals(items) {
@@ -86,6 +117,34 @@ function confidenceBadgeHtml(conf) {
   return '';
 }
 
+function detectAiPresetId(aiConfig = {}) {
+  const presets = Array.isArray(AI_PROVIDER_PRESETS) ? AI_PROVIDER_PRESETS : [];
+  if (!presets.length) return 'gemini';
+  const provider = aiConfig.provider || 'gemini';
+  const baseUrl = String(aiConfig.baseUrl || '').trim().replace(/\/+$/, '');
+  if (provider === 'gemini') {
+    return presets.find((p) => p.id === 'gemini')?.id || presets[0].id;
+  }
+  const byUrl = presets.find((p) => p.baseUrl && p.baseUrl.replace(/\/+$/, '') === baseUrl);
+  return byUrl ? byUrl.id : presets[0].id;
+}
+
+function getPresetById(presetId) {
+  const presets = Array.isArray(AI_PROVIDER_PRESETS) ? AI_PROVIDER_PRESETS : [];
+  return presets.find((p) => p.id === presetId) || presets[0] || {
+    id: 'gemini',
+    label: 'Google Gemini（免费额度）',
+    shortLabel: 'Gemini 免费',
+    regionHint: '海外直连 · 推荐',
+    provider: 'gemini',
+    baseUrl: '',
+    model: 'gemini-2.5-flash',
+    keyPlaceholder: '粘贴 AIza... 开头的免费 Gemini Key',
+    keyUrl: 'https://aistudio.google.com/apikey',
+    guideTitle: 'Google AI Studio 免费申请',
+  };
+}
+
 function resetPhotoDraft() {
   photoState.image = null;
   photoState.analyzing = false;
@@ -95,6 +154,8 @@ function resetPhotoDraft() {
   photoState.activePendingId = null;
   photoState.showInlineSearch = false;
   photoState.searchQuery = '';
+  photoState.portionMultiplier = 1;
+  photoState.oilLevel = 'normal';
 }
 
 export async function renderPhotoView(container, ctx, options = {}) {
@@ -104,6 +165,10 @@ export async function renderPhotoView(container, ctx, options = {}) {
     photoState.mealType = options.mealType;
   } else if (!photoState.mealType) {
     photoState.mealType = guessDefaultMealType();
+  }
+
+  if (!photoState.quickAiPresetId) {
+    photoState.quickAiPresetId = detectAiPresetId(profile.aiConfig);
   }
 
   const [pendingPhotos, customFoods, dayMeals, savedDayTarget] = await Promise.all([
@@ -123,10 +188,25 @@ export async function renderPhotoView(container, ctx, options = {}) {
   const isOnline = navigator.onLine;
   const aiConfig = profile.aiConfig || {};
   const hasApiKey = Boolean(aiConfig.apiKey && aiConfig.apiKey.trim());
-  const providerLabel =
-    aiConfig.provider === 'openai_compat'
-      ? (aiConfig.model || '自定义视觉模型')
-      : (aiConfig.model || 'gemini-2.5-flash');
+  const activeProvider = aiConfig.provider || 'gemini';
+  const activeScope = makeModelsScopeKey(activeProvider, aiConfig.baseUrl || '');
+  const activeModel = aiConfig.model || (activeProvider === 'gemini' ? 'gemini-2.5-flash' : 'glm-4v-flash');
+  const matchingAvailableModels = (
+    Array.isArray(aiConfig.availableModels) &&
+    aiConfig.availableModels.length > 0 &&
+    (!aiConfig.modelsScope || aiConfig.modelsScope === activeScope)
+  )
+    ? aiConfig.availableModels
+    : [];
+
+  const matchedCfgPreset = AI_PROVIDER_PRESETS.find(
+    (p) =>
+      p.provider === activeProvider &&
+      (!p.baseUrl || p.baseUrl.replace(/\/+$/, '') === String(aiConfig.baseUrl || '').trim().replace(/\/+$/, ''))
+  );
+  const providerShortName = matchedCfgPreset ? matchedCfgPreset.shortLabel : (activeProvider === 'gemini' ? 'Gemini' : '自定义 AI');
+
+  const activeQuickPreset = getPresetById(photoState.quickAiPresetId);
 
   // Build quick suggestion chips from result.suggestedFoodIds or popular defaults
   const foodById = new Map(FOOD_DB.map((f) => [f.id, f]));
@@ -141,6 +221,8 @@ export async function renderPhotoView(container, ctx, options = {}) {
   }
 
   const totals = computeItemsTotals(photoState.items);
+  const isBusy = photoState.compressing || photoState.analyzing;
+  const isOfflineResult = photoState.result?.mode === 'offline';
 
   container.innerHTML = `
     <div class="view-stack">
@@ -157,45 +239,140 @@ export async function renderPhotoView(container, ctx, options = {}) {
         </div>
       </section>
 
-      <!-- Transparent Mode Banner -->
+      <!-- Transparent Mode Banner + Live Model Refresh / Switcher -->
       ${
         isOnline && hasApiKey
-          ? `<div class="mode-banner mode-banner-ai">
-               <div class="mode-banner-text">
-                 <strong>✨ 已连接免费 AI 视觉模型（${escapeHtml(providerLabel)}）</strong>
-                 <span>拍照或选图后点击「开始分析」，由你本机直连 AI 服务商估算热量。</span>
+          ? `<div class="mode-banner mode-banner-ai mode-banner-col">
+               <div class="mode-banner-top-row">
+                 <div class="mode-banner-text">
+                   <strong>✨ AI 视觉估卡（${escapeHtml(providerShortName)}）</strong>
+                   <span>当前模型：<code class="inline-model-code">${escapeHtml(activeModel)}</code></span>
+                 </div>
+                 <div class="mode-banner-actions">
+                   <button type="button" class="btn btn-secondary btn-sm" id="btn-photo-refresh-models" ${photoState.fetchingModels ? 'disabled' : ''}>
+                     ${photoState.fetchingModels ? '更新中…' : '🔄 更新模型'}
+                   </button>
+                   <button type="button" class="btn btn-ghost btn-sm" id="photo-goto-ai-cfg">配置</button>
+                 </div>
                </div>
-               <button type="button" class="btn btn-ghost btn-sm" id="photo-goto-ai-cfg">配置</button>
+               ${
+                 matchingAvailableModels.length > 1 || photoState.showModelSwitcher
+                   ? `<div class="photo-model-bar">
+                        <label class="photo-model-bar-label" for="photo-model-select">切换模型</label>
+                        <select id="photo-model-select" class="select photo-model-select">
+                          ${
+                            matchingAvailableModels.some((m) => m.id === activeModel)
+                              ? ''
+                              : `<option value="${escapeHtml(activeModel)}" selected>${escapeHtml(activeModel)}（当前）</option>`
+                          }
+                          ${matchingAvailableModels
+                            .map(
+                              (m) => `<option value="${escapeHtml(m.id)}" ${m.id === activeModel ? 'selected' : ''}>${escapeHtml((m.recommended ? '⭐ ' : '') + (m.label || m.id))}</option>`
+                            )
+                            .join('')}
+                        </select>
+                      </div>`
+                   : ''
+               }
              </div>`
           : `<div class="mode-banner mode-banner-offline">
                <div class="mode-banner-text">
-                 <strong>${isOnline ? '📱 当前使用离线模式（未配置 AI Key）' : '✈️ 当前处于离线模式'}</strong>
-                 <span>支持离线画面参考 + 快速组件拼配，也可在「数据设置」填入免费的 Google Gemini API Key 开启 AI 自动识图（0元服务器成本）。</span>
+                 <strong>${isOnline ? '📱 当前为离线初估模式（未配置 AI Key）' : '✈️ 当前处于离线模式'}</strong>
+                 <span>${
+                   isOnline
+                     ? '拍完即出离线餐型初估，也可 30 秒填入免费 AI Key 开启真正看图识菜（0 元服务器成本）。'
+                     : '拍完即出离线餐型初估 + 快速微调，也可暂存队列待联网后用 AI 精算。'
+                 }</span>
                </div>
-               <button type="button" class="btn btn-secondary btn-sm" id="photo-goto-ai-cfg">配置免费 AI</button>
+               ${
+                 isOnline
+                   ? `<button type="button" class="btn btn-primary btn-sm" id="btn-toggle-quick-ai">
+                        ${photoState.showQuickAiSetup ? '收起配置' : '✨ 免费开 AI'}
+                      </button>`
+                   : `<button type="button" class="btn btn-secondary btn-sm" id="photo-goto-ai-cfg">AI 设置</button>`
+               }
              </div>`
       }
 
-      <!-- Camera / Upload Card -->
+      <!-- Inline Free AI Quick-Setup Card (when online & no API key) -->
+      ${
+        isOnline && !hasApiKey
+          ? `<section class="card quick-ai-card ${photoState.showQuickAiSetup ? '' : 'quick-ai-collapsed'}" id="photo-quick-ai-card">
+               ${
+                 !photoState.showQuickAiSetup
+                   ? `<button type="button" class="quick-ai-teaser" id="btn-expand-quick-ai">
+                        <div class="quick-ai-teaser-left">
+                          <strong>✨ 开启真正 AI 看图估卡（0 元免费）</strong>
+                          <span>支持智谱 GLM-4V-Flash（国内免翻墙免费）与 Google Gemini</span>
+                        </div>
+                        <span class="quick-ai-teaser-cta">去填写 ›</span>
+                      </button>`
+                   : `<div class="stack-sm">
+                        <div class="row-between">
+                          <div>
+                            <h3 class="card-title">✨ 开启真正 AI 看图估卡（0 元免费）</h3>
+                            <span class="card-sub-hint">保存后将自动匹配你 Key 实时可用的视觉模型</span>
+                          </div>
+                          <button type="button" class="btn btn-ghost btn-sm" id="btn-close-quick-ai">收起</button>
+                        </div>
+
+                        <div class="ai-preset-grid" id="quick-ai-presets">
+                          ${AI_PROVIDER_PRESETS.map(
+                            (p) => `
+                              <button type="button" class="ai-preset-chip ${activeQuickPreset.id === p.id ? 'active' : ''}" data-quick-preset="${escapeHtml(p.id)}">
+                                <strong>${escapeHtml(p.shortLabel)}</strong>
+                                <span>${escapeHtml(p.regionHint)}</span>
+                              </button>
+                            `
+                          ).join('')}
+                        </div>
+
+                        <div class="quick-ai-link-bar">
+                          <span class="text-secondary">${escapeHtml(activeQuickPreset.guideTitle)} · 默认 ${escapeHtml(activeQuickPreset.model)}</span>
+                          <a class="quick-ai-ext-link" href="${escapeHtml(activeQuickPreset.keyUrl)}" target="_blank" rel="noopener noreferrer">免费领取 Key ↗</a>
+                        </div>
+
+                        <div class="password-input-wrap">
+                          <input id="quick-ai-key-input" class="input" type="password" value="${escapeHtml(photoState.quickAiKeyDraft)}" placeholder="${escapeHtml(activeQuickPreset.keyPlaceholder)}" autocomplete="off" spellcheck="false">
+                          <button type="button" class="btn btn-ghost btn-sm password-toggle-btn" id="btn-quick-toggle-key">显示</button>
+                        </div>
+
+                        <div class="quick-ai-actions">
+                          <button type="button" class="btn btn-primary btn-block" id="btn-save-quick-ai" ${photoState.fetchingModels ? 'disabled' : ''}>
+                            ${photoState.fetchingModels ? '正在验证并同步可用模型…' : (photoState.image ? '✨ 保存 Key 并立即 AI 识别' : '✅ 保存 Key 并自动匹配模型')}
+                          </button>
+                          <button type="button" class="btn btn-ghost btn-sm" id="photo-goto-ai-cfg-2">更多高级选项 ›</button>
+                        </div>
+                      </div>`
+               }
+             </section>`
+          : ''
+      }
+
+      <!-- Camera / Upload Card (iOS Safari reliable sr-only-file + native <label>) -->
       <section class="card photo-capture-card">
-        <input type="file" id="photo-camera-input" class="hidden" accept="image/*" capture="environment">
-        <input type="file" id="photo-gallery-input" class="hidden" accept="image/*">
+        <input type="file" id="photo-camera-input" class="sr-only-file" accept="image/*" capture="environment">
+        <input type="file" id="photo-gallery-input" class="sr-only-file" accept="image/*">
+
+        <div id="photo-compress-status" class="compress-status-bar ${photoState.compressing ? '' : 'hidden'}">
+          <div class="analyzing-spinner spinner-sm" aria-hidden="true"></div>
+          <span>正在本地压缩并读取照片，请稍候…</span>
+        </div>
 
         ${
           !photoState.image
             ? `<div class="photo-dropzone">
                  <div class="photo-dropzone-icon" aria-hidden="true">📸</div>
-                 <h2 class="photo-dropzone-title">拍下这一餐，快速估算卡路里</h2>
-                 <p class="photo-dropzone-desc">支持现场拍照或从 iPhone 相册选图，照片自动本地压缩保存</p>
+                 <h2 class="photo-dropzone-title">拍下这一餐，自动估算卡路里</h2>
+                 <p class="photo-dropzone-desc">拍照或选图后立即自动出估卡结果，照片自动本地压缩保存</p>
                  <div class="photo-capture-btns">
-                   <button type="button" class="btn btn-primary" id="btn-open-camera" ${photoState.compressing ? 'disabled' : ''}>
+                   <label for="photo-camera-input" class="btn btn-primary ${isBusy ? 'is-disabled' : ''}" role="button">
                      📷 拍照分析
-                   </button>
-                   <button type="button" class="btn btn-secondary" id="btn-open-gallery" ${photoState.compressing ? 'disabled' : ''}>
+                   </label>
+                   <label for="photo-gallery-input" class="btn btn-secondary ${isBusy ? 'is-disabled' : ''}" role="button">
                      🖼️ 从相册选择
-                   </button>
+                   </label>
                  </div>
-                 ${photoState.compressing ? '<p class="photo-loading-hint">正在本地压缩照片…</p>' : ''}
                </div>`
             : `<div class="photo-preview-stage">
                  <div class="photo-preview-frame">
@@ -206,9 +383,10 @@ export async function renderPhotoView(container, ctx, options = {}) {
                  </div>
 
                  <div class="photo-retake-row">
-                   <button type="button" class="btn btn-ghost btn-sm" id="btn-open-camera">📷 重拍</button>
-                   <button type="button" class="btn btn-ghost btn-sm" id="btn-open-gallery">🖼️ 换图</button>
-                   <button type="button" class="btn btn-ghost btn-sm text-danger" id="btn-clear-photo">清空</button>
+                   <label for="photo-camera-input" class="btn btn-ghost btn-sm ${isBusy ? 'is-disabled' : ''}" role="button">📷 重拍</label>
+                   <label for="photo-gallery-input" class="btn btn-ghost btn-sm ${isBusy ? 'is-disabled' : ''}" role="button">🖼️ 换图</label>
+                   <button type="button" class="btn btn-ghost btn-sm" id="btn-save-pending" ${isBusy ? 'disabled' : ''}>📥 暂存队列</button>
+                   <button type="button" class="btn btn-ghost btn-sm text-danger" id="btn-clear-photo" ${isBusy ? 'disabled' : ''}>清空</button>
                  </div>
 
                  ${
@@ -216,22 +394,14 @@ export async function renderPhotoView(container, ctx, options = {}) {
                      ? `<div class="analyzing-box">
                           <div class="analyzing-spinner" aria-hidden="true"></div>
                           <div>
-                            <strong>${isOnline && hasApiKey ? '正在调用 AI 视觉识别食物成分…' : '正在本地分析照片画面参考…'}</strong>
-                            <p class="text-muted">估算克重、热量与宏量营养素，请稍候</p>
+                            <strong>${isOnline && hasApiKey ? `正在调用 AI 视觉识别（${escapeHtml(activeModel)}）…` : '正在本地分析照片并生成热量初估…'}</strong>
+                            <p class="text-muted">若当前模型不可用将自动发现并切换可用模型</p>
                           </div>
                         </div>`
-                     : `<div class="photo-action-stack">
-                          <button type="button" class="btn btn-primary btn-block" id="btn-run-analyze">
-                            🔍 ${isOnline && hasApiKey ? '开始 AI 识别食物成分' : '开始离线画面参考与拼配'}
+                     : `<div class="photo-reanalyze-row">
+                          <button type="button" class="btn btn-secondary btn-sm btn-block" id="btn-run-analyze">
+                            🔍 ${isOnline && hasApiKey ? `重新用 ${escapeHtml(activeModel)} 识别` : '重新分析照片'}
                           </button>
-                          <div class="grid-2">
-                            <button type="button" class="btn btn-secondary btn-sm" id="btn-save-pending">
-                              📥 暂存待联网分析
-                            </button>
-                            <button type="button" class="btn btn-secondary btn-sm" id="btn-manual-compose">
-                              🧩 直接手动拼配
-                            </button>
-                          </div>
                         </div>`
                  }
                </div>`
@@ -240,17 +410,17 @@ export async function renderPhotoView(container, ctx, options = {}) {
 
       <!-- Analysis Result & Editable Food Composer -->
       ${
-        photoState.image && (photoState.result || photoState.items.length > 0)
+        photoState.image && !photoState.analyzing && (photoState.result || photoState.items.length > 0)
           ? `<section class="card photo-result-card" id="photo-result-section">
                <div class="card-header">
                  <div>
-                   <h2 class="card-title">识别与成分清单</h2>
-                   <span class="card-sub-hint">所有项目均可直接修改克重与营养数值</span>
+                   <h2 class="card-title">热量估算与成分清单</h2>
+                   <span class="card-sub-hint">点击下方数值可直接微调克重、热量与营养素</span>
                  </div>
                  ${
                    photoState.result?.mode === 'ai'
-                     ? '<span class="badge badge-success">✨ AI 视觉识别</span>'
-                     : '<span class="badge badge-warn">📱 离线画面参考</span>'
+                     ? `<span class="badge badge-success">✨ AI 识别${photoState.result.resolvedModel ? ` · ${escapeHtml(photoState.result.resolvedModel)}` : ''}</span>`
+                     : '<span class="badge badge-warn">📱 离线初估</span>'
                  }
                </div>
 
@@ -258,30 +428,111 @@ export async function renderPhotoView(container, ctx, options = {}) {
                  photoState.result?.errorFallbackReason
                    ? `<div class="fallback-alert">
                         <div class="fallback-alert-text">
-                          <strong>AI 识别未完成，已自动切换为离线拼配</strong>
+                          <strong>AI 识别未完成，已自动生成离线初估</strong>
                           <p>${escapeHtml(photoState.result.errorFallbackReason)}</p>
                         </div>
-                        <button type="button" class="btn btn-secondary btn-sm" id="btn-fallback-queue">📥 暂存队列稍后重试</button>
+                        <div class="fallback-alert-actions">
+                          ${
+                            isOnline && hasApiKey
+                              ? `<button type="button" class="btn btn-primary btn-sm" id="btn-fallback-refresh-models">🔄 更新可用模型</button>`
+                              : ''
+                          }
+                          <button type="button" class="btn btn-secondary btn-sm" id="btn-fallback-queue">📥 暂存队列</button>
+                          <button type="button" class="btn btn-ghost btn-sm" id="btn-fallback-ai-cfg">检查 AI 配置</button>
+                        </div>
                       </div>`
                    : ''
                }
 
+               <!-- Interactive Offline Instant Estimator Controls -->
                ${
-                 photoState.result?.summary
-                   ? `<div class="analysis-summary-box">
-                        <p class="analysis-summary-text">${escapeHtml(photoState.result.summary)}</p>
-                        ${photoState.result.tips ? `<p class="analysis-tips-text">💡 ${escapeHtml(photoState.result.tips)}</p>` : ''}
+                 isOfflineResult
+                   ? `<div class="offline-estimator-panel">
+                        <div class="offline-estimate-hero">
+                          <div class="offline-hero-top">
+                            <div class="offline-hero-headline">
+                              离线初估约 <strong class="tabular-nums" id="offline-hero-kcal">${Math.round(totals.calories)}</strong> <small>kcal</small>
+                            </div>
+                            ${
+                              isOnline && !hasApiKey
+                                ? `<button type="button" class="btn btn-primary btn-sm" id="btn-offline-open-ai">✨ 开启 AI 精算</button>`
+                                : ''
+                            }
+                          </div>
+                          <p class="offline-hero-sub">可一键切换餐型、份量与油盐程度；填入免费 AI Key 后即可开启真正看图识菜。</p>
+                        </div>
+
+                        <div class="tuning-block">
+                          <span class="form-label">1. 切换餐型模板</span>
+                          <div class="offline-presets-grid" id="offline-presets-grid">
+                            ${OFFLINE_MEAL_PRESETS.map(
+                              (preset) => `
+                                <button type="button" class="offline-preset-btn ${photoState.offlinePresetId === preset.id ? 'active' : ''}" data-preset-id="${escapeHtml(preset.id)}">
+                                  <span class="preset-icon" aria-hidden="true">${escapeHtml(preset.icon || '🍽️')}</span>
+                                  <span class="preset-label">${escapeHtml(preset.label)}</span>
+                                </button>
+                              `
+                            ).join('')}
+                          </div>
+                        </div>
+
+                        <div class="tuning-duo">
+                          <div class="tuning-block">
+                            <span class="form-label">2. 份量大小</span>
+                            <div class="tuning-chips-row" id="offline-portion-row">
+                              ${PORTION_OPTIONS.map(
+                                (opt) => `
+                                  <button type="button" class="chip ${Math.abs(photoState.portionMultiplier - opt.val) < 0.05 ? 'active' : ''}" data-portion="${opt.val}">
+                                    ${escapeHtml(opt.label)}
+                                  </button>
+                                `
+                              ).join('')}
+                            </div>
+                          </div>
+
+                          <div class="tuning-block">
+                            <span class="form-label">3. 油盐程度</span>
+                            <div class="tuning-chips-row" id="offline-oil-row">
+                              ${OIL_OPTIONS.map(
+                                (opt) => `
+                                  <button type="button" class="chip ${photoState.oilLevel === opt.val ? 'active' : ''}" data-oil="${opt.val}">
+                                    ${escapeHtml(opt.label)}
+                                  </button>
+                                `
+                              ).join('')}
+                            </div>
+                          </div>
+                        </div>
+
                         ${
-                          photoState.result.visualCues?.length
-                            ? `<div class="visual-cues-row">
-                                 ${photoState.result.visualCues
-                                   .map((cue) => `<span class="cue-pill">${escapeHtml(cue)}</span>`)
-                                   .join('')}
-                               </div>`
+                          photoState.result?.visualCues?.length || photoState.result?.summary || photoState.result?.tips
+                            ? `<details class="cues-accordion">
+                                 <summary>查看离线画面参考线索与说明（非云端 AI 精算）</summary>
+                                 <div class="cues-accordion-body">
+                                   ${photoState.result.summary ? `<p class="analysis-summary-text">${escapeHtml(photoState.result.summary)}</p>` : ''}
+                                   ${photoState.result.tips ? `<p class="analysis-tips-text">💡 ${escapeHtml(photoState.result.tips)}</p>` : ''}
+                                   ${
+                                     photoState.result.visualCues?.length
+                                       ? `<div class="visual-cues-row">
+                                            ${photoState.result.visualCues
+                                              .map((cue) => `<span class="cue-pill">${escapeHtml(cue)}</span>`)
+                                              .join('')}
+                                          </div>`
+                                       : ''
+                                   }
+                                 </div>
+                               </details>`
                             : ''
                         }
                       </div>`
-                   : ''
+                   : (
+                       photoState.result?.summary
+                         ? `<div class="analysis-summary-box">
+                              <p class="analysis-summary-text">${escapeHtml(photoState.result.summary)}</p>
+                              ${photoState.result.tips ? `<p class="analysis-tips-text">💡 ${escapeHtml(photoState.result.tips)}</p>` : ''}
+                            </div>`
+                         : ''
+                     )
                }
 
                <!-- Editable Items -->
@@ -290,7 +541,7 @@ export async function renderPhotoView(container, ctx, options = {}) {
                    photoState.items.length === 0
                      ? `<div class="empty-state compact-empty">
                           <p>还没有食物成分条目</p>
-                          <p class="text-muted">点下方推荐食物快捷拼配，或搜索 130+ 离线食物库添加</p>
+                          <p class="text-muted">点上方餐型模板或下方常见食物即可一键添加</p>
                         </div>`
                      : photoState.items
                          .map(
@@ -358,7 +609,7 @@ export async function renderPhotoView(container, ctx, options = {}) {
                ${
                  photoState.showInlineSearch
                    ? `<div class="inline-food-picker" id="photo-inline-picker">
-                        <input type="search" id="photo-inline-search-input" class="input" value="${escapeHtml(photoState.searchQuery)}" placeholder="搜索 130+ 离线食物（如 米饭、牛肉、西兰花、mlt）">
+                        <input type="search" id="photo-inline-search-input" class="input" value="${escapeHtml(photoState.searchQuery)}" placeholder="搜索 160+ 离线食物（如 米饭、牛肉、西兰花、mlt）">
                         <div class="inline-search-results" id="photo-inline-results"></div>
                       </div>`
                    : ''
@@ -420,7 +671,7 @@ export async function renderPhotoView(container, ctx, options = {}) {
                            </div>
                            <div class="pending-actions">
                              <button type="button" class="btn btn-primary btn-sm" data-pending-ai="${escapeHtml(pq.id)}">✨ 联网 AI 分析</button>
-                             <button type="button" class="btn btn-secondary btn-sm" data-pending-offline="${escapeHtml(pq.id)}">离线拼配</button>
+                             <button type="button" class="btn btn-secondary btn-sm" data-pending-offline="${escapeHtml(pq.id)}">离线初估</button>
                              <button type="button" class="btn btn-ghost btn-sm text-danger" data-pending-del="${escapeHtml(pq.id)}">删除</button>
                            </div>
                          </div>
@@ -435,18 +686,182 @@ export async function renderPhotoView(container, ctx, options = {}) {
     </div>
   `;
 
-  // Helper to update live totals DOM without full re-render (preserves focus while typing!)
+  // Helper to update live totals DOM without full re-render (preserves mobile keyboard focus!)
   const syncLiveTotalsDom = () => {
     const t = computeItemsTotals(photoState.items);
+    const roundedCal = Math.round(t.calories);
     const kcalEl = container.querySelector('#photo-total-kcal');
+    const heroKcalEl = container.querySelector('#offline-hero-kcal');
     const macrosEl = container.querySelector('#photo-total-macros');
     const saveBtn = container.querySelector('#btn-save-photo-meal');
-    if (kcalEl) kcalEl.innerHTML = `${Math.round(t.calories)} <small>kcal</small>`;
+    if (kcalEl) kcalEl.innerHTML = `${roundedCal} <small>kcal</small>`;
+    if (heroKcalEl) heroKcalEl.textContent = String(roundedCal);
     if (macrosEl) {
       macrosEl.innerHTML = `<span>蛋白 ${t.protein.toFixed(1)}g</span><span>·</span><span>碳水 ${t.carbs.toFixed(1)}g</span><span>·</span><span>脂肪 ${t.fat.toFixed(1)}g</span>`;
     }
     if (saveBtn) saveBtn.disabled = photoState.items.length === 0;
   };
+
+  // Run Analysis (auto-heals 404 models and persists resolvedModel + availableModels!)
+  const runAnalysis = async (forceOffline = false) => {
+    if (!photoState.image || photoState.analyzing) return;
+    photoState.analyzing = true;
+    await renderPhotoView(container, ctx);
+
+    try {
+      const liveAiConfig = ctx.profile?.aiConfig || {};
+      const res = forceOffline
+        ? await analyzePhotoOffline(photoState.image.dataUrl)
+        : await analyzeMealPhoto(photoState.image, liveAiConfig);
+
+      photoState.result = res;
+
+      if (res.mode === 'ai') {
+        // Persist auto-healed resolvedModel and/or discovered availableModels!
+        const hasNewModel = Boolean(res.resolvedModel && res.resolvedModel !== liveAiConfig.model);
+        const hasNewList = Array.isArray(res.availableModels) && res.availableModels.length > 0;
+        if (hasNewModel || hasNewList) {
+          const scope = makeModelsScopeKey(liveAiConfig.provider || 'gemini', liveAiConfig.baseUrl || '');
+          const nextAiConfig = {
+            ...liveAiConfig,
+            ...(res.resolvedModel ? { model: res.resolvedModel } : {}),
+            ...(hasNewList
+              ? {
+                  availableModels: res.availableModels,
+                  modelsScope: scope,
+                  modelsFetchedAt: new Date().toISOString(),
+                }
+              : {}),
+          };
+          const updatedProfile = await saveProfile({ aiConfig: nextAiConfig });
+          ctx.setProfile(updatedProfile);
+        }
+
+        photoState.items = Array.isArray(res.items) ? res.items.map((it) => makeDraftItem(it)) : [];
+      } else {
+        const presetId = res.matchedPresetId || OFFLINE_MEAL_PRESETS[0]?.id || 'rice_box';
+        photoState.offlinePresetId = presetId;
+        photoState.portionMultiplier = Number(res.portionMultiplier) || 1;
+        photoState.oilLevel = res.oilLevel || 'normal';
+
+        if (Array.isArray(res.items) && res.items.length > 0) {
+          photoState.items = res.items.map((it) => makeDraftItem(it));
+        } else {
+          const built = buildOfflinePresetItems(
+            photoState.offlinePresetId,
+            photoState.portionMultiplier,
+            photoState.oilLevel
+          );
+          photoState.items = (built.items || []).map((it) => makeDraftItem(it));
+        }
+      }
+
+      const finalTotal = Math.round(computeItemsTotals(photoState.items).calories);
+      if (res.mode === 'ai' && res.modelSwitchedFrom && res.resolvedModel && res.modelSwitchedFrom !== res.resolvedModel) {
+        ctx.toast(`${res.modelSwitchedFrom} 不可用，已自动切换为 ${res.resolvedModel} 并保存`, 'success');
+      } else if (res.mode === 'ai' && photoState.items.length > 0) {
+        ctx.toast(`AI 已识别 ${photoState.items.length} 种食物，共约 ${finalTotal} kcal`, 'success');
+      } else if (res.errorFallbackReason) {
+        ctx.toast(`AI 调用未成功，已为你生成离线初估（约 ${finalTotal} kcal）`, 'warn');
+      } else {
+        ctx.toast(`已生成离线初估约 ${finalTotal} kcal，可按餐型与份量一键微调`, 'info');
+      }
+    } catch (err) {
+      const built = buildOfflinePresetItems(photoState.offlinePresetId, photoState.portionMultiplier, photoState.oilLevel);
+      photoState.result = {
+        mode: 'offline',
+        provider: 'offline',
+        matchedPresetId: photoState.offlinePresetId,
+        items: built.items,
+        totalCalories: built.totalCalories,
+        summary: '已切换为本地离线餐型初估，可直接微调份量后保存。',
+        tips: '在上方配置免费 AI Key 可开启自动识菜。',
+        errorFallbackReason: err?.message || '分析遇到异常',
+      };
+      photoState.items = (built.items || []).map((it) => makeDraftItem(it));
+      ctx.toast(`分析遇到问题，已生成离线初估：${err?.message || '请重试'}`, 'warn');
+    } finally {
+      photoState.analyzing = false;
+      await renderPhotoView(container, ctx);
+      container.querySelector('#photo-result-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  };
+
+  // Refresh available models right from the Photo page
+  const refreshModelsInline = async () => {
+    const liveAiConfig = ctx.profile?.aiConfig || {};
+    if (!liveAiConfig.apiKey?.trim()) {
+      ctx.toast('请先填写 API Key', 'warn');
+      return;
+    }
+    if (!navigator.onLine) {
+      ctx.toast('当前离线，联网后可更新可用模型列表', 'warn');
+      return;
+    }
+    if (photoState.fetchingModels) return;
+
+    photoState.fetchingModels = true;
+    await renderPhotoView(container, ctx);
+
+    try {
+      const res = await listAvailableModels(liveAiConfig);
+      if (res.ok && Array.isArray(res.models) && res.models.length > 0) {
+        const scope = makeModelsScopeKey(liveAiConfig.provider || 'gemini', liveAiConfig.baseUrl || '');
+        const currentExists = res.models.some((m) => m.id === liveAiConfig.model);
+        const switched = !currentExists && Boolean(res.recommendedModel);
+        const nextModel = switched ? res.recommendedModel : (liveAiConfig.model || res.recommendedModel || res.models[0].id);
+
+        const updated = await saveProfile({
+          aiConfig: {
+            ...liveAiConfig,
+            model: nextModel,
+            availableModels: res.models,
+            modelsScope: scope,
+            modelsFetchedAt: new Date().toISOString(),
+          },
+        });
+        ctx.setProfile(updated);
+        photoState.showModelSwitcher = true;
+        ctx.toast(
+          switched
+            ? `已更新 ${res.models.length} 个可用模型，并自动切换为 ${nextModel}`
+            : `已更新 ${res.models.length} 个可用模型（当前：${nextModel}）`,
+          'success'
+        );
+      } else {
+        ctx.toast(res.message || '未能拉取模型列表，请检查 Key 或前往设置', 'warn');
+      }
+    } catch (err) {
+      ctx.toast(`更新模型列表失败：${err?.message || '网络异常'}`, 'warn');
+    } finally {
+      photoState.fetchingModels = false;
+      await renderPhotoView(container, ctx);
+    }
+  };
+
+  container.querySelector('#btn-photo-refresh-models')?.addEventListener('click', refreshModelsInline);
+  container.querySelector('#btn-fallback-refresh-models')?.addEventListener('click', async () => {
+    await refreshModelsInline();
+    if (photoState.image && ctx.profile?.aiConfig?.apiKey?.trim()) {
+      await runAnalysis(false);
+    }
+  });
+
+  // Inline model dropdown switch right on Photo banner
+  container.querySelector('#photo-model-select')?.addEventListener('change', async (e) => {
+    const chosenModel = e.target.value;
+    if (!chosenModel) return;
+    const liveAiConfig = ctx.profile?.aiConfig || {};
+    const updated = await saveProfile({
+      aiConfig: {
+        ...liveAiConfig,
+        model: chosenModel,
+      },
+    });
+    ctx.setProfile(updated);
+    ctx.toast(`已切换 AI 模型为 ${chosenModel}`, 'success');
+    await renderPhotoView(container, ctx);
+  });
 
   // Meal type switcher
   container.querySelector('#photo-meal-types')?.addEventListener('click', (e) => {
@@ -460,51 +875,162 @@ export async function renderPhotoView(container, ctx, options = {}) {
     }
   });
 
-  // Jump to AI settings
-  container.querySelector('#photo-goto-ai-cfg')?.addEventListener('click', () => {
-    ctx.navigateTo('settings', { focusAi: true });
+  // Navigation to full AI settings
+  const goToAiSettings = () => ctx.navigateTo('settings', { focusAi: true });
+  container.querySelector('#photo-goto-ai-cfg')?.addEventListener('click', goToAiSettings);
+  container.querySelector('#photo-goto-ai-cfg-2')?.addEventListener('click', goToAiSettings);
+  container.querySelector('#btn-fallback-ai-cfg')?.addEventListener('click', goToAiSettings);
+
+  // Inline Free AI Quick-Setup toggles & actions
+  const openQuickAiSetup = () => {
+    photoState.showQuickAiSetup = true;
+    renderPhotoView(container, ctx).then(() => {
+      const card = container.querySelector('#photo-quick-ai-card');
+      card?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      container.querySelector('#quick-ai-key-input')?.focus();
+    });
+  };
+
+  container.querySelector('#btn-toggle-quick-ai')?.addEventListener('click', () => {
+    photoState.showQuickAiSetup = !photoState.showQuickAiSetup;
+    renderPhotoView(container, ctx);
+  });
+  container.querySelector('#btn-expand-quick-ai')?.addEventListener('click', openQuickAiSetup);
+  container.querySelector('#btn-offline-open-ai')?.addEventListener('click', openQuickAiSetup);
+  container.querySelector('#btn-close-quick-ai')?.addEventListener('click', () => {
+    photoState.showQuickAiSetup = false;
+    renderPhotoView(container, ctx);
   });
 
-  // File input triggers
-  const cameraInput = container.querySelector('#photo-camera-input');
-  const galleryInput = container.querySelector('#photo-gallery-input');
-
-  container.querySelectorAll('#btn-open-camera').forEach((btn) => {
-    btn.addEventListener('click', () => cameraInput?.click());
-  });
-  container.querySelectorAll('#btn-open-gallery').forEach((btn) => {
-    btn.addEventListener('click', () => galleryInput?.click());
+  container.querySelector('#quick-ai-presets')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-quick-preset]');
+    if (!btn) return;
+    photoState.quickAiPresetId = btn.dataset.quickPreset;
+    renderPhotoView(container, ctx);
   });
 
-  const handleSelectedFile = async (file) => {
-    if (!file) return;
-    photoState.compressing = true;
+  const quickKeyInput = container.querySelector('#quick-ai-key-input');
+  quickKeyInput?.addEventListener('input', () => {
+    photoState.quickAiKeyDraft = quickKeyInput.value;
+  });
+
+  container.querySelector('#btn-quick-toggle-key')?.addEventListener('click', (e) => {
+    if (!quickKeyInput) return;
+    const isHidden = quickKeyInput.type === 'password';
+    quickKeyInput.type = isHidden ? 'text' : 'password';
+    e.currentTarget.textContent = isHidden ? '隐藏' : '显示';
+  });
+
+  container.querySelector('#btn-save-quick-ai')?.addEventListener('click', async () => {
+    const keyVal = (quickKeyInput?.value || photoState.quickAiKeyDraft || '').trim();
+    if (!keyVal) {
+      ctx.toast('请先粘贴免费的 API Key', 'warn');
+      quickKeyInput?.focus();
+      return;
+    }
+    const preset = getPresetById(photoState.quickAiPresetId);
+    const scope = makeModelsScopeKey(preset.provider, preset.baseUrl || '');
+    const initialCfg = {
+      provider: preset.provider,
+      apiKey: keyVal,
+      model: preset.model,
+      baseUrl: preset.baseUrl || '',
+      availableModels: [],
+      modelsScope: '',
+      modelsFetchedAt: null,
+    };
+
+    const savedInitial = await saveProfile({ aiConfig: initialCfg });
+    ctx.setProfile(savedInitial);
+    photoState.quickAiKeyDraft = '';
+
+    if (photoState.image) {
+      photoState.showQuickAiSetup = false;
+      ctx.toast(`已保存 ${preset.shortLabel} Key，正在 AI 识别…`, 'success');
+      await runAnalysis(false);
+      return;
+    }
+
+    // No photo loaded yet: immediately discover available models so user starts with a valid model!
+    photoState.fetchingModels = true;
     await renderPhotoView(container, ctx);
+
     try {
-      const compressed = await compressImageFile(file, 800, 0.72);
-      photoState.image = compressed;
-      photoState.result = null;
-      photoState.items = [];
-      photoState.activePendingId = null;
-      photoState.compressing = false;
-      ctx.toast(`照片已本地压缩至 ${Math.max(1, Math.round(compressed.sizeBytes / 1024))} KB`, 'success');
-      await renderPhotoView(container, ctx);
-    } catch (err) {
-      photoState.compressing = false;
-      ctx.toast(`照片处理失败：${err?.message || '请重试'}`, 'danger');
+      const disc = await listAvailableModels(initialCfg);
+      if (disc.ok && Array.isArray(disc.models) && disc.models.length > 0) {
+        const currentExists = disc.models.some((m) => m.id === initialCfg.model);
+        const activeM = currentExists ? initialCfg.model : (disc.recommendedModel || disc.models[0].id);
+        const updated = await saveProfile({
+          aiConfig: {
+            ...initialCfg,
+            model: activeM,
+            availableModels: disc.models,
+            modelsScope: scope,
+            modelsFetchedAt: new Date().toISOString(),
+          },
+        });
+        ctx.setProfile(updated);
+        photoState.showQuickAiSetup = false;
+        photoState.showModelSwitcher = disc.models.length > 1;
+        ctx.toast(`已激活 ${preset.shortLabel}（模型：${activeM}，共 ${disc.models.length} 个可用）`, 'success');
+      } else {
+        photoState.showQuickAiSetup = false;
+        ctx.toast(`已保存 ${preset.shortLabel} 免费 AI Key（默认模型：${preset.model}）`, 'success');
+      }
+    } catch (_) {
+      photoState.showQuickAiSetup = false;
+      ctx.toast(`已保存 ${preset.shortLabel} 免费 AI Key`, 'success');
+    } finally {
+      photoState.fetchingModels = false;
       await renderPhotoView(container, ctx);
     }
+  });
+
+  // File input handlers — keep DOM element alive until compression finishes, clear value in finally!
+  const cameraInput = container.querySelector('#photo-camera-input');
+  const galleryInput = container.querySelector('#photo-gallery-input');
+  const compressStatusBar = container.querySelector('#photo-compress-status');
+
+  const handleSelectedFile = async (file, inputEl) => {
+    if (!file || photoState.compressing) return;
+    photoState.compressing = true;
+    compressStatusBar?.classList.remove('hidden');
+
+    let compressed = null;
+    try {
+      compressed = await compressImageFile(file, 800, 0.72);
+    } catch (err) {
+      photoState.compressing = false;
+      compressStatusBar?.classList.add('hidden');
+      ctx.toast(`照片处理失败：${err?.message || '请重新拍摄或更换照片'}`, 'danger');
+      return;
+    } finally {
+      if (inputEl) {
+        try {
+          inputEl.value = '';
+        } catch (_) {
+          // ignore readonly input edge case
+        }
+      }
+    }
+
+    photoState.image = compressed;
+    photoState.result = null;
+    photoState.items = [];
+    photoState.activePendingId = null;
+    photoState.compressing = false;
+
+    // Immediately auto-estimate calories upon photo capture/selection!
+    await runAnalysis(false);
   };
 
   cameraInput?.addEventListener('change', (e) => {
     const file = e.target.files?.[0];
-    e.target.value = '';
-    handleSelectedFile(file);
+    if (file) handleSelectedFile(file, e.target);
   });
   galleryInput?.addEventListener('change', (e) => {
     const file = e.target.files?.[0];
-    e.target.value = '';
-    handleSelectedFile(file);
+    if (file) handleSelectedFile(file, e.target);
   });
 
   container.querySelector('#btn-clear-photo')?.addEventListener('click', () => {
@@ -512,44 +1038,47 @@ export async function renderPhotoView(container, ctx, options = {}) {
     renderPhotoView(container, ctx);
   });
 
-  // Run Analysis (AI or Offline fallback)
-  const runAnalysis = async (forceOffline = false) => {
-    if (!photoState.image || photoState.analyzing) return;
-    photoState.analyzing = true;
-    await renderPhotoView(container, ctx);
-
-    try {
-      const res = forceOffline
-        ? await analyzePhotoOffline(photoState.image.dataUrl)
-        : await analyzeMealPhoto(photoState.image, profile.aiConfig || {});
-
-      photoState.result = res;
-      photoState.items = Array.isArray(res.items) ? res.items.map((it) => makeDraftItem(it)) : [];
-      if (res.mode === 'ai' && photoState.items.length > 0) {
-        ctx.toast(`AI 已识别 ${photoState.items.length} 种食物，共约 ${Math.round(res.totalCalories)} kcal`, 'success');
-      } else if (res.errorFallbackReason) {
-        ctx.toast('AI 调用失败，已切换到离线拼配模式', 'warn');
-      } else {
-        ctx.toast('已完成离线画面参考，点击下方食物即可快速拼配', 'info');
-      }
-    } catch (err) {
-      ctx.toast(`分析失败：${err?.message || '请稍后重试'}`, 'danger');
-    } finally {
-      photoState.analyzing = false;
-      await renderPhotoView(container, ctx);
-      container.querySelector('#photo-result-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }
-  };
-
   container.querySelector('#btn-run-analyze')?.addEventListener('click', () => runAnalysis(false));
 
-  container.querySelector('#btn-manual-compose')?.addEventListener('click', async () => {
-    if (!photoState.result) {
-      await runAnalysis(true);
-    } else {
-      photoState.showInlineSearch = true;
-      await renderPhotoView(container, ctx);
+  // Offline Instant Estimator: Meal Preset / Portion / Oil chips
+  const applyOfflineTuning = () => {
+    const built = buildOfflinePresetItems(
+      photoState.offlinePresetId,
+      photoState.portionMultiplier,
+      photoState.oilLevel
+    );
+    photoState.items = (built.items || []).map((it) => makeDraftItem(it));
+    if (photoState.result) {
+      photoState.result = {
+        ...photoState.result,
+        matchedPresetId: photoState.offlinePresetId,
+        portionMultiplier: photoState.portionMultiplier,
+        oilLevel: photoState.oilLevel,
+        totalCalories: built.totalCalories,
+      };
     }
+    renderPhotoView(container, ctx);
+  };
+
+  container.querySelector('#offline-presets-grid')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-preset-id]');
+    if (!btn) return;
+    photoState.offlinePresetId = btn.dataset.presetId;
+    applyOfflineTuning();
+  });
+
+  container.querySelector('#offline-portion-row')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-portion]');
+    if (!btn) return;
+    photoState.portionMultiplier = Number(btn.dataset.portion) || 1;
+    applyOfflineTuning();
+  });
+
+  container.querySelector('#offline-oil-row')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-oil]');
+    if (!btn) return;
+    photoState.oilLevel = btn.dataset.oil || 'normal';
+    applyOfflineTuning();
   });
 
   // Save current photo to offline pending queue
@@ -611,7 +1140,6 @@ export async function renderPhotoView(container, ctx, options = {}) {
       } else {
         item[field] = field === 'grams' || field === 'calories' ? Math.round(val) : Number(val.toFixed(1));
         if (field !== 'grams') {
-          // User manually overrode nutrition, detach auto-scaling
           item._per100g = null;
         }
       }
@@ -763,7 +1291,7 @@ export async function renderPhotoView(container, ctx, options = {}) {
         carbs: Number(t.carbs.toFixed(1)),
         fat: Number(t.fat.toFixed(1)),
         grams: Math.round(t.grams),
-        servingLabel: validItems.length === 1 ? `${validItems[0].grams}g` : `整餐拼配 (${Math.round(t.grams)}g)`,
+        servingLabel: validItems.length === 1 ? `${validItems[0].grams}g` : `整餐估算 (${Math.round(t.grams)}g)`,
         photoDataUrl,
         source,
         notes,
@@ -826,12 +1354,15 @@ export async function renderPhotoView(container, ctx, options = {}) {
       const pq = pendingById.get(btn.dataset.pendingAi);
       if (!pq) return;
       if (!navigator.onLine) {
-        ctx.toast('当前仍处于离线状态，请联网后重试或先用「离线拼配」', 'warn');
+        ctx.toast('当前仍处于离线状态，请联网后重试或先用「离线初估」', 'warn');
         return;
       }
-      if (!hasApiKey) {
-        ctx.toast('尚未填写免费 AI API Key，请先在「数据设置」配置', 'warn');
-        ctx.navigateTo('settings', { focusAi: true });
+      if (!Boolean(ctx.profile?.aiConfig?.apiKey?.trim())) {
+        ctx.toast('尚未填写免费 AI Key，可在上方 30 秒填入免费密钥', 'warn');
+        loadPendingIntoWorkspace(pq);
+        photoState.showQuickAiSetup = true;
+        await renderPhotoView(container, ctx);
+        container.querySelector('#photo-quick-ai-card')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
         return;
       }
       loadPendingIntoWorkspace(pq);

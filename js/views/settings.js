@@ -7,7 +7,24 @@ import {
   saveProfile,
 } from '../storage.js';
 import { formatDateLocal } from '../calculator.js';
-import { testAiConnection } from '../photo-analyzer.js';
+import {
+  testAiConnection,
+  listAvailableModels,
+  AI_PROVIDER_PRESETS,
+} from '../photo-analyzer.js';
+
+const DEFAULT_GEMINI_MODELS = [
+  { id: 'gemini-2.5-flash', label: 'gemini-2.5-flash（推荐 · 速度快精度高）', recommended: true },
+  { id: 'gemini-2.0-flash', label: 'gemini-2.0-flash（稳定备选）' },
+  { id: 'gemini-2.5-flash-lite', label: 'gemini-2.5-flash-lite（轻量高速）' },
+  { id: 'gemini-2.0-flash-lite', label: 'gemini-2.0-flash-lite（轻量备选）' },
+  { id: 'gemini-1.5-flash', label: 'gemini-1.5-flash（经典视觉模型）' },
+];
+
+function makeModelsScopeKey(provider, baseUrl = '') {
+  if (provider !== 'openai_compat') return 'gemini';
+  return `openai_compat:${String(baseUrl || '').trim().replace(/\/+$/, '').toLowerCase()}`;
+}
 
 function formatBytes(bytes) {
   const n = Number(bytes);
@@ -27,6 +44,17 @@ function formatIsoCN(iso) {
   const hh = String(d.getHours()).padStart(2, '0');
   const mm = String(d.getMinutes()).padStart(2, '0');
   return `${y}-${m}-${day} ${hh}:${mm}`;
+}
+
+function formatShortTimeCN(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${m}-${day} ${hh}:${mm}`;
 }
 
 function triggerBlobDownload(blob, filename) {
@@ -60,10 +88,75 @@ async function shareOrDownloadFile(content, filename, mimeType, shareTitle) {
     if (err && err.name === 'AbortError') {
       return 'cancelled';
     }
-    // Fall back to direct download if Web Share fails
   }
   triggerBlobDownload(blob, filename);
   return 'downloaded';
+}
+
+function matchPresetFromConfig(ai) {
+  const presets = Array.isArray(AI_PROVIDER_PRESETS) ? AI_PROVIDER_PRESETS : [];
+  if ((ai.provider || 'gemini') === 'gemini') {
+    return presets.find((p) => p.id === 'gemini') || null;
+  }
+  const cleanUrl = String(ai.baseUrl || '').trim().replace(/\/+$/, '');
+  return presets.find((p) => p.baseUrl && p.baseUrl.replace(/\/+$/, '') === cleanUrl) || null;
+}
+
+function buildModelOptions({ provider, baseUrl, currentModel, liveModels, liveScope }) {
+  const scope = makeModelsScopeKey(provider, baseUrl);
+  const hasMatchingLive = Array.isArray(liveModels) && liveModels.length > 0 && (!liveScope || liveScope === scope);
+
+  const seen = new Set();
+  const options = [];
+  const pushOpt = (id, label, recommended = false) => {
+    const cleanId = String(id || '').trim();
+    if (!cleanId || seen.has(cleanId)) return;
+    seen.add(cleanId);
+    const displayLabel = label ? String(label) : cleanId;
+    options.push({
+      id: cleanId,
+      label: recommended && !displayLabel.includes('推荐') ? `⭐ ${displayLabel}` : displayLabel,
+      recommended,
+    });
+  };
+
+  if (hasMatchingLive) {
+    for (const m of liveModels) {
+      pushOpt(m.id, m.label || m.id, Boolean(m.recommended));
+    }
+  } else if (provider === 'gemini') {
+    for (const m of DEFAULT_GEMINI_MODELS) {
+      pushOpt(m.id, m.label, Boolean(m.recommended));
+    }
+  } else {
+    const preset = matchPresetFromConfig({ provider, baseUrl });
+    if (preset && preset.model) {
+      pushOpt(preset.model, `${preset.model}（${preset.shortLabel} 推荐）`, true);
+    }
+    for (const p of AI_PROVIDER_PRESETS) {
+      if (p.provider === 'openai_compat' && p.model && (!preset || p.id !== preset.id)) {
+        if (!baseUrl || p.baseUrl.replace(/\/+$/, '') === String(baseUrl).trim().replace(/\/+$/, '')) {
+          pushOpt(p.model, `${p.model}（${p.shortLabel}）`);
+        }
+      }
+    }
+  }
+
+  const trimmedCurrent = String(currentModel || '').trim();
+  const currentInList = trimmedCurrent && seen.has(trimmedCurrent);
+  if (trimmedCurrent && !currentInList) {
+    options.unshift({
+      id: trimmedCurrent,
+      label: `${trimmedCurrent}（当前配置）`,
+      recommended: false,
+    });
+  }
+
+  return {
+    options,
+    hasMatchingLive,
+    liveCount: hasMatchingLive ? liveModels.length : 0,
+  };
 }
 
 export async function renderSettingsView(container, ctx, options = {}) {
@@ -83,8 +176,13 @@ export async function renderSettingsView(container, ctx, options = {}) {
     apiKey: profile.aiConfig?.apiKey || '',
     model: profile.aiConfig?.model || 'gemini-2.5-flash',
     baseUrl: profile.aiConfig?.baseUrl || '',
+    availableModels: Array.isArray(profile.aiConfig?.availableModels) ? profile.aiConfig.availableModels : [],
+    modelsScope: profile.aiConfig?.modelsScope || (profile.aiConfig?.availableModels?.length ? makeModelsScopeKey(profile.aiConfig?.provider || 'gemini', profile.aiConfig?.baseUrl || '') : ''),
+    modelsFetchedAt: profile.aiConfig?.modelsFetchedAt || null,
   };
   const hasAiKey = Boolean(ai.apiKey.trim());
+  const matchedPreset = matchPresetFromConfig(ai);
+  const initialPresetId = matchedPreset ? matchedPreset.id : '';
 
   const canWebShareFiles = (() => {
     try {
@@ -181,19 +279,41 @@ export async function renderSettingsView(container, ctx, options = {}) {
         <div class="card-header">
           <div>
             <h2 class="card-title">免费 AI 拍照识图配置</h2>
-            <span class="card-sub-hint">BYOK 架构 · 0 元服务器成本 · 直连模型服务商</span>
+            <span class="card-sub-hint">BYOK 架构 · 支持自动拉取你的 Key 实时可用模型</span>
           </div>
           <span class="badge ${hasAiKey ? 'badge-success' : 'badge-warn'}" id="ai-cfg-badge">
-            ${hasAiKey ? '已配置 Key' : '离线模式'}
+            ${hasAiKey ? '已配置 Key' : '离线初估模式'}
           </span>
         </div>
 
         <form id="ai-config-form" class="stack-sm">
           <div class="form-group">
-            <label class="form-label">AI 服务商</label>
+            <label class="form-label">一键填入免费视觉服务商预设</label>
+            <div class="ai-preset-grid" id="settings-ai-presets">
+              ${AI_PROVIDER_PRESETS.map(
+                (p) => `
+                  <button type="button" class="ai-preset-chip ${initialPresetId === p.id ? 'active' : ''}" data-preset-id="${escapeHtml(p.id)}">
+                    <strong>${escapeHtml(p.shortLabel)}</strong>
+                    <span>${escapeHtml(p.regionHint)}</span>
+                  </button>
+                `
+              ).join('')}
+            </div>
+            <div class="quick-ai-link-bar" id="settings-preset-link-bar">
+              ${
+                matchedPreset
+                  ? `<span class="text-secondary">${escapeHtml(matchedPreset.guideTitle)}</span>
+                     <a class="quick-ai-ext-link" href="${escapeHtml(matchedPreset.keyUrl)}" target="_blank" rel="noopener noreferrer">免费领取 Key ↗</a>`
+                  : `<span class="text-secondary">自定义 OpenAI 兼容视觉接口</span>`
+              }
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label class="form-label">接口协议类型</label>
             <div class="segmented-row" id="ai-provider-group">
               <button type="button" class="chip ${ai.provider === 'gemini' ? 'active' : ''}" data-provider="gemini">
-                Google Gemini（免费额度）
+                Google Gemini
               </button>
               <button type="button" class="chip ${ai.provider === 'openai_compat' ? 'active' : ''}" data-provider="openai_compat">
                 OpenAI 兼容接口
@@ -204,49 +324,63 @@ export async function renderSettingsView(container, ctx, options = {}) {
           <div class="form-group">
             <label class="form-label" for="ai-api-key">API Key</label>
             <div class="password-input-wrap">
-              <input id="ai-api-key" class="input" type="password" value="${escapeHtml(ai.apiKey)}" placeholder="${ai.provider === 'gemini' ? '粘贴 AIza... 开头的免费 Gemini Key' : '粘贴 sk-... 开头的 API Key'}" autocomplete="off" spellcheck="false">
+              <input id="ai-api-key" class="input" type="password" value="${escapeHtml(ai.apiKey)}" placeholder="${escapeHtml(matchedPreset?.keyPlaceholder || (ai.provider === 'gemini' ? '粘贴 AIza... 开头的免费 Gemini Key' : '粘贴 sk-... 开头的 API Key'))}" autocomplete="off" spellcheck="false">
               <button type="button" class="btn btn-ghost btn-sm password-toggle-btn" id="btn-toggle-key">显示</button>
             </div>
             <p class="field-hint">🔒 密钥仅保存在你本机 IndexedDB 中，绝不上传至任何第三方中转服务器。</p>
           </div>
 
-          <div id="ai-gemini-fields" class="${ai.provider === 'gemini' ? '' : 'hidden'}">
+          <div id="ai-openai-fields" class="${ai.provider === 'openai_compat' ? '' : 'hidden'}">
             <div class="form-group">
-              <label class="form-label" for="ai-gemini-model">Gemini 视觉模型</label>
-              <select id="ai-gemini-model" class="select">
-                <option value="gemini-2.5-flash" ${ai.model === 'gemini-2.5-flash' ? 'selected' : ''}>gemini-2.5-flash（推荐 · 速度快精度高）</option>
-                <option value="gemini-2.0-flash" ${ai.model === 'gemini-2.0-flash' ? 'selected' : ''}>gemini-2.0-flash（稳定备选）</option>
-              </select>
+              <label class="form-label" for="ai-base-url">接口 Base URL</label>
+              <input id="ai-base-url" class="input" type="url" value="${escapeHtml(ai.baseUrl)}" placeholder="例如 https://open.bigmodel.cn/api/paas/v4">
             </div>
           </div>
 
-          <div id="ai-openai-fields" class="stack-sm ${ai.provider === 'openai_compat' ? '' : 'hidden'}">
-            <div class="form-group">
-              <label class="form-label" for="ai-base-url">接口 Base URL</label>
-              <input id="ai-base-url" class="input" type="url" value="${escapeHtml(ai.baseUrl)}" placeholder="例如 https://openrouter.ai/api/v1">
+          <!-- Dynamic Model Selector (works for Gemini & OpenAI-compat) -->
+          <div class="form-group">
+            <div class="model-label-row">
+              <label class="form-label" for="ai-model-select">视觉模型</label>
+              <button type="button" class="btn btn-secondary btn-sm model-refresh-btn" id="btn-fetch-models">
+                🔄 自动获取可用模型
+              </button>
             </div>
-            <div class="form-group">
-              <label class="form-label" for="ai-openai-model">视觉模型名称</label>
-              <input id="ai-openai-model" class="input" type="text" value="${escapeHtml(ai.provider === 'openai_compat' ? ai.model : '')}" placeholder="例如 qwen/qwen2.5-vl-72b-instruct:free">
-            </div>
+            <select id="ai-model-select" class="select"></select>
+            <input id="ai-custom-model" class="input hidden" type="text" placeholder="输入自定义模型 ID，例如 gemini-2.5-flash 或 glm-4v-flash" autocomplete="off" spellcheck="false">
+            <p class="models-meta-hint" id="ai-models-meta"></p>
           </div>
 
           <div id="ai-test-result" class="ai-test-result hidden"></div>
 
           <div class="grid-2">
-            <button type="submit" class="btn btn-primary">保存 AI 配置</button>
+            <button type="submit" class="btn btn-primary" id="btn-save-ai-cfg">保存 AI 配置</button>
             <button type="button" class="btn btn-secondary" id="btn-test-ai">⚡ 测试连接</button>
           </div>
         </form>
 
         <details class="guide-accordion">
-          <summary>📖 如何 0 成本申请 Google Gemini 免费 API Key？</summary>
-          <ol class="guide-steps-list">
-            <li>用浏览器打开 <strong>aistudio.google.com</strong>（Google AI Studio）并登录 Google 账号。</li>
-            <li>在左侧菜单点击 <strong>「Get API key」→「Create API key」</strong>，免费生成一串以 <code>AIza</code> 开头的密钥。</li>
-            <li>复制密钥粘贴到上方输入框，点击 <strong>「保存 AI 配置」</strong> 和 <strong>「测试连接」</strong> 即可使用！</li>
-            <li>个人日常三餐拍照完全在免费额度内；无网或未填 Key 时，App 仍提供 100% 可用的离线拼配模式。</li>
-          </ol>
+          <summary>📖 如何 0 成本申请免费 AI 拍照 Key（国内免翻墙 / 海外）？</summary>
+          <div class="guide-dual-box">
+            <div class="guide-section">
+              <h4 class="guide-section-title">方案一：智谱 GLM-4V-Flash（国内免翻墙 · 免费视觉模型）</h4>
+              <ol class="guide-steps-list">
+                <li>打开 <a href="https://open.bigmodel.cn/usercenter/apikeys" target="_blank" rel="noopener noreferrer">智谱开放平台 API Keys ↗</a>，使用手机号注册登录。</li>
+                <li>点击 <strong>「添加新的 API Key」</strong> 并复制生成的密钥。</li>
+                <li>回到本页点击上方 <strong>「智谱免费（国内直连）」</strong> 预设（自动填入 <code>glm-4v-flash</code> 与国内直连地址），粘贴 Key 后点 <strong>「测试连接」</strong> 即可！</li>
+              </ol>
+            </div>
+
+            <div class="guide-section">
+              <h4 class="guide-section-title">方案二：Google Gemini（海外免费额度 · 推荐）</h4>
+              <ol class="guide-steps-list">
+                <li>打开 <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Google AI Studio API Key ↗</a> 并登录 Google 账号。</li>
+                <li>点击 <strong>「Create API key」</strong> 免费生成一串以 <code>AIza</code> 开头的密钥。</li>
+                <li>回到本页点击 <strong>「Gemini 免费」</strong> 预设，粘贴 Key 后点 <strong>「🔄 自动获取可用模型」</strong> 或 <strong>「测试连接」</strong>，系统会自动同步你的 Key 可用模型列表！</li>
+              </ol>
+            </div>
+
+            <p class="field-hint">💡 若无网或暂不配置 Key，拍照页仍提供 100% 离线餐型初估 + 份量/油盐微调 + 160+ 本地食物库拼配。</p>
+          </div>
         </details>
       </section>
 
@@ -392,30 +526,262 @@ export async function renderSettingsView(container, ctx, options = {}) {
     openImportBackupModal(ctx, () => renderSettingsView(container, ctx));
   });
 
-  // AI Provider Switch & Form Handling
+  // Dynamic AI Config + Live Model Discovery State
   let selectedProvider = ai.provider;
+  let liveModels = ai.availableModels;
+  let liveModelsScope = ai.modelsScope;
+  let liveModelsFetchedAt = ai.modelsFetchedAt;
+  let lastAutoFetchedKey = ai.apiKey;
+  let isFetchingModels = false;
+
+  const presetsGroup = container.querySelector('#settings-ai-presets');
+  const presetLinkBar = container.querySelector('#settings-preset-link-bar');
   const providerGroup = container.querySelector('#ai-provider-group');
-  const geminiFields = container.querySelector('#ai-gemini-fields');
   const openaiFields = container.querySelector('#ai-openai-fields');
   const apiKeyInput = container.querySelector('#ai-api-key');
-  const geminiModelSelect = container.querySelector('#ai-gemini-model');
   const baseUrlInput = container.querySelector('#ai-base-url');
-  const openaiModelInput = container.querySelector('#ai-openai-model');
+  const modelSelect = container.querySelector('#ai-model-select');
+  const customModelInput = container.querySelector('#ai-custom-model');
+  const modelsMetaEl = container.querySelector('#ai-models-meta');
+  const fetchModelsBtn = container.querySelector('#btn-fetch-models');
   const testResultEl = container.querySelector('#ai-test-result');
+
+  const getSelectedModelValue = () => {
+    if (!modelSelect) return ai.model || 'gemini-2.5-flash';
+    if (modelSelect.value === '__custom__') {
+      return (customModelInput?.value || '').trim();
+    }
+    return (modelSelect.value || '').trim();
+  };
+
+  const renderModelDropdown = (preferredModel) => {
+    if (!modelSelect) return;
+    const baseUrl = selectedProvider === 'openai_compat' ? (baseUrlInput?.value || '').trim() : '';
+    const built = buildModelOptions({
+      provider: selectedProvider,
+      baseUrl,
+      currentModel: preferredModel,
+      liveModels,
+      liveScope: liveModelsScope,
+    });
+
+    modelSelect.innerHTML = [
+      ...built.options.map(
+        (opt) => `<option value="${escapeHtml(opt.id)}">${escapeHtml(opt.label)}</option>`
+      ),
+      '<option value="__custom__">✏️ 自定义输入模型名...</option>',
+    ].join('');
+
+    const targetVal = String(preferredModel || '').trim();
+    if (targetVal && built.options.some((o) => o.id === targetVal)) {
+      modelSelect.value = targetVal;
+      customModelInput?.classList.add('hidden');
+    } else if (built.options.length > 0 && !targetVal) {
+      modelSelect.value = built.options[0].id;
+      customModelInput?.classList.add('hidden');
+    } else if (targetVal) {
+      modelSelect.value = '__custom__';
+      if (customModelInput) {
+        customModelInput.value = targetVal;
+        customModelInput.classList.remove('hidden');
+      }
+    } else {
+      modelSelect.value = '__custom__';
+      customModelInput?.classList.remove('hidden');
+    }
+
+    if (modelsMetaEl) {
+      if (built.hasMatchingLive) {
+        const tsText = liveModelsFetchedAt ? ` · 更新于 ${formatShortTimeCN(liveModelsFetchedAt)}` : '';
+        modelsMetaEl.textContent = `✅ 已同步 ${built.liveCount} 个你的 Key 实时可用模型${tsText}`;
+        modelsMetaEl.classList.add('is-live');
+      } else {
+        modelsMetaEl.textContent =
+          selectedProvider === 'gemini'
+            ? '粘贴 Key 后点击「🔄 自动获取可用模型」，避免 404 模型不可用'
+            : '可点「🔄 自动获取可用模型」同步列表，或选「自定义输入模型名」手动填写';
+        modelsMetaEl.classList.remove('is-live');
+      }
+    }
+  };
+
+  const syncProviderFields = (provider, nextModel) => {
+    selectedProvider = provider;
+    providerGroup?.querySelectorAll('button[data-provider]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.provider === provider);
+    });
+    openaiFields?.classList.toggle('hidden', provider !== 'openai_compat');
+    renderModelDropdown(nextModel !== undefined ? nextModel : getSelectedModelValue());
+  };
+
+  modelSelect?.addEventListener('change', () => {
+    if (modelSelect.value === '__custom__') {
+      customModelInput?.classList.remove('hidden');
+      customModelInput?.focus();
+    } else {
+      customModelInput?.classList.add('hidden');
+    }
+  });
+
+  // Initial model dropdown render
+  renderModelDropdown(ai.model);
+
+  const collectAiDraft = () => {
+    const baseUrl = selectedProvider === 'openai_compat' ? (baseUrlInput?.value || '').trim() : '';
+    const scope = makeModelsScopeKey(selectedProvider, baseUrl);
+    const model = getSelectedModelValue() || (selectedProvider === 'gemini' ? 'gemini-2.5-flash' : 'glm-4v-flash');
+    const keepLive = Array.isArray(liveModels) && liveModels.length > 0 && (!liveModelsScope || liveModelsScope === scope);
+    return {
+      provider: selectedProvider,
+      apiKey: (apiKeyInput?.value || '').trim(),
+      model,
+      baseUrl,
+      availableModels: keepLive ? liveModels : [],
+      modelsScope: keepLive ? scope : '',
+      modelsFetchedAt: keepLive ? liveModelsFetchedAt : null,
+    };
+  };
+
+  const runLiveModelDiscovery = async ({ quiet = false, persist = true } = {}) => {
+    if (isFetchingModels) return null;
+    const cfg = collectAiDraft();
+    if (!cfg.apiKey) {
+      if (!quiet) ctx.toast('请先粘贴 API Key 再获取可用模型列表', 'warn');
+      return null;
+    }
+    if (!navigator.onLine) {
+      if (!quiet) ctx.toast('当前处于离线状态，联网后可获取可用模型', 'warn');
+      return null;
+    }
+
+    isFetchingModels = true;
+    if (fetchModelsBtn) {
+      fetchModelsBtn.disabled = true;
+      fetchModelsBtn.textContent = '获取中…';
+    }
+
+    try {
+      const res = await listAvailableModels(cfg);
+      if (res.ok && Array.isArray(res.models) && res.models.length > 0) {
+        const scope = makeModelsScopeKey(cfg.provider, cfg.baseUrl);
+        const nowIso = new Date().toISOString();
+        liveModels = res.models;
+        liveModelsScope = scope;
+        liveModelsFetchedAt = nowIso;
+        lastAutoFetchedKey = cfg.apiKey;
+
+        const currentExists = res.models.some((m) => m.id === cfg.model);
+        const switched = !currentExists && Boolean(res.recommendedModel);
+        const nextModel = switched ? res.recommendedModel : (cfg.model || res.recommendedModel || res.models[0].id);
+
+        renderModelDropdown(nextModel);
+
+        if (persist) {
+          const updated = await saveProfile({
+            aiConfig: {
+              provider: cfg.provider,
+              apiKey: cfg.apiKey,
+              baseUrl: cfg.baseUrl,
+              model: nextModel,
+              availableModels: res.models,
+              modelsScope: scope,
+              modelsFetchedAt: nowIso,
+            },
+          });
+          ctx.setProfile(updated);
+          const badge = container.querySelector('#ai-cfg-badge');
+          if (badge) {
+            badge.className = 'badge badge-success';
+            badge.textContent = '已同步模型';
+          }
+        }
+
+        if (switched) {
+          ctx.toast(`已同步 ${res.models.length} 个可用模型，已自动切换为 ${nextModel}`, 'success');
+        } else if (!quiet) {
+          ctx.toast(res.message || `已同步 ${res.models.length} 个可用模型`, 'success');
+        }
+        return { ...res, selectedModel: nextModel, switched };
+      }
+
+      if (!quiet) {
+        ctx.toast(res.message || '未能拉取模型列表，可手动选择或输入模型名', 'warn');
+      }
+      return res;
+    } catch (err) {
+      if (!quiet) {
+        ctx.toast(`获取可用模型失败：${err?.message || '网络异常'}`, 'warn');
+      }
+      return null;
+    } finally {
+      isFetchingModels = false;
+      if (fetchModelsBtn) {
+        fetchModelsBtn.disabled = false;
+        fetchModelsBtn.textContent = '🔄 自动获取可用模型';
+      }
+    }
+  };
+
+  fetchModelsBtn?.addEventListener('click', () => runLiveModelDiscovery({ quiet: false, persist: true }));
+
+  // Auto-discover available models when user pastes/changes a Gemini key and blurs
+  apiKeyInput?.addEventListener('blur', () => {
+    const keyVal = (apiKeyInput.value || '').trim();
+    if (!keyVal || keyVal.length < 25 || !navigator.onLine) return;
+    if (selectedProvider !== 'gemini') return;
+    const scope = makeModelsScopeKey('gemini', '');
+    const alreadyFetchedForKey = keyVal === lastAutoFetchedKey && liveModels.length > 0 && liveModelsScope === scope;
+    if (!alreadyFetchedForKey) {
+      lastAutoFetchedKey = keyVal;
+      runLiveModelDiscovery({ quiet: true, persist: true });
+    }
+  });
+
+  presetsGroup?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-preset-id]');
+    if (!btn) return;
+    const preset = AI_PROVIDER_PRESETS.find((p) => p.id === btn.dataset.presetId);
+    if (!preset) return;
+
+    presetsGroup.querySelectorAll('button[data-preset-id]').forEach((b) => b.classList.toggle('active', b === btn));
+    if (baseUrlInput) baseUrlInput.value = preset.baseUrl || '';
+
+    const targetScope = makeModelsScopeKey(preset.provider, preset.baseUrl || '');
+    const cachedMatch = liveModels.length > 0 && liveModelsScope === targetScope;
+    const targetModel = cachedMatch
+      ? (liveModels.find((m) => m.recommended)?.id || liveModels[0].id)
+      : (preset.model || '');
+
+    syncProviderFields(preset.provider, targetModel);
+
+    if (apiKeyInput) {
+      apiKeyInput.placeholder = preset.keyPlaceholder || '';
+    }
+    if (presetLinkBar) {
+      presetLinkBar.innerHTML = `
+        <span class="text-secondary">${escapeHtml(preset.guideTitle)}</span>
+        <a class="quick-ai-ext-link" href="${escapeHtml(preset.keyUrl)}" target="_blank" rel="noopener noreferrer">免费领取 Key ↗</a>
+      `;
+    }
+    ctx.toast(`已切换至「${preset.shortLabel}」预设`, 'info');
+  });
 
   providerGroup?.addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-provider]');
     if (!btn) return;
-    selectedProvider = btn.dataset.provider;
-    providerGroup.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b === btn));
-    geminiFields?.classList.toggle('hidden', selectedProvider !== 'gemini');
-    openaiFields?.classList.toggle('hidden', selectedProvider !== 'openai_compat');
+    const nextProvider = btn.dataset.provider;
+    const defaultModel = nextProvider === 'gemini' ? 'gemini-2.5-flash' : (baseUrlInput?.value ? getSelectedModelValue() : 'glm-4v-flash');
+    syncProviderFields(nextProvider, defaultModel);
     if (apiKeyInput) {
       apiKeyInput.placeholder =
         selectedProvider === 'gemini'
           ? '粘贴 AIza... 开头的免费 Gemini Key'
           : '粘贴 sk-... 开头的 API Key';
     }
+  });
+
+  baseUrlInput?.addEventListener('change', () => {
+    renderModelDropdown(getSelectedModelValue());
   });
 
   container.querySelector('#btn-toggle-key')?.addEventListener('click', (e) => {
@@ -425,23 +791,39 @@ export async function renderSettingsView(container, ctx, options = {}) {
     e.currentTarget.textContent = isHidden ? '隐藏' : '显示';
   });
 
-  const collectAiDraft = () => ({
-    provider: selectedProvider,
-    apiKey: (apiKeyInput?.value || '').trim(),
-    model:
-      selectedProvider === 'gemini'
-        ? (geminiModelSelect?.value || 'gemini-2.5-flash')
-        : ((openaiModelInput?.value || '').trim() || 'gpt-4o-mini'),
-    baseUrl: selectedProvider === 'openai_compat' ? (baseUrlInput?.value || '').trim() : '',
-  });
-
   container.querySelector('#ai-config-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const cfg = collectAiDraft();
-    const updated = await saveProfile({ aiConfig: cfg });
-    ctx.setProfile(updated);
-    ctx.toast(cfg.apiKey ? 'AI 拍照配置已安全保存至本机' : '已清除 API Key，当前使用离线模式', 'success');
-    await renderSettingsView(container, ctx);
+    const saveBtn = container.querySelector('#btn-save-ai-cfg');
+    let cfg = collectAiDraft();
+
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.textContent = '保存中…';
+    }
+
+    try {
+      const updated = await saveProfile({ aiConfig: cfg });
+      ctx.setProfile(updated);
+
+      // Best-effort auto-fetch if key present & no live models cached for current scope yet
+      const scope = makeModelsScopeKey(cfg.provider, cfg.baseUrl);
+      const needsFetch = cfg.apiKey.length >= 25 && navigator.onLine && (!liveModels.length || liveModelsScope !== scope);
+      if (needsFetch) {
+        const disc = await runLiveModelDiscovery({ quiet: true, persist: true });
+        if (disc?.ok && disc.switched) {
+          // Toast already shown by runLiveModelDiscovery
+          return;
+        }
+      }
+
+      ctx.toast(cfg.apiKey ? `AI 拍照配置已保存（模型：${ctx.profile?.aiConfig?.model || cfg.model}）` : '已清除 API Key，当前使用离线初估模式', 'success');
+      await renderSettingsView(container, ctx);
+    } finally {
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = '保存 AI 配置';
+      }
+    }
   });
 
   container.querySelector('#btn-test-ai')?.addEventListener('click', async (e) => {
@@ -460,26 +842,66 @@ export async function renderSettingsView(container, ctx, options = {}) {
     btn.textContent = '测试中…';
     if (testResultEl) {
       testResultEl.className = 'ai-test-result ai-test-pending';
-      testResultEl.textContent = '正在向模型服务商发送轻量连通性测试…';
+      testResultEl.textContent = '正在测试模型连通性（若当前模型 404 将自动发现可用模型）…';
     }
 
     try {
       const res = await testAiConnection(cfg);
-      if (testResultEl) {
-        testResultEl.className = `ai-test-result ${res.ok ? 'ai-test-ok' : 'ai-test-fail'}`;
-        testResultEl.textContent = `${res.ok ? '✅ ' : '❌ '}${res.message}`;
+      const scope = makeModelsScopeKey(cfg.provider, cfg.baseUrl);
+      const nowIso = new Date().toISOString();
+
+      if (Array.isArray(res.availableModels) && res.availableModels.length > 0) {
+        liveModels = res.availableModels;
+        liveModelsScope = scope;
+        liveModelsFetchedAt = nowIso;
+        lastAutoFetchedKey = cfg.apiKey;
       }
+
       if (res.ok) {
-        // Also auto-save verified config so user doesn't forget
-        const updated = await saveProfile({ aiConfig: cfg });
+        const finalModel = res.resolvedModel || cfg.model;
+        const switched = Boolean(res.resolvedModel && res.resolvedModel !== cfg.model);
+        renderModelDropdown(finalModel);
+
+        const updated = await saveProfile({
+          aiConfig: {
+            provider: cfg.provider,
+            apiKey: cfg.apiKey,
+            baseUrl: cfg.baseUrl,
+            model: finalModel,
+            availableModels: liveModelsScope === scope ? liveModels : cfg.availableModels,
+            modelsScope: liveModelsScope === scope ? scope : cfg.modelsScope,
+            modelsFetchedAt: liveModelsScope === scope ? liveModelsFetchedAt : cfg.modelsFetchedAt,
+          },
+        });
         ctx.setProfile(updated);
+
         const badge = container.querySelector('#ai-cfg-badge');
         if (badge) {
           badge.className = 'badge badge-success';
           badge.textContent = '已验证可用';
         }
-        ctx.toast('连接成功，已自动保存 AI 配置', 'success');
+
+        if (testResultEl) {
+          testResultEl.className = 'ai-test-result ai-test-ok';
+          testResultEl.textContent = switched
+            ? `✅ 原模型（${cfg.model}）不可用，已自动切换并保存为 ${finalModel}！`
+            : `✅ ${res.message || `连接成功（当前模型：${finalModel}）`}`;
+        }
+
+        ctx.toast(
+          switched
+            ? `原模型不可用，已自动切换并保存为 ${finalModel}`
+            : `连接成功，已自动保存配置（${finalModel}）`,
+          'success'
+        );
       } else {
+        if (liveModels.length > 0 && liveModelsScope === scope) {
+          renderModelDropdown(cfg.model);
+        }
+        if (testResultEl) {
+          testResultEl.className = 'ai-test-result ai-test-fail';
+          testResultEl.textContent = `❌ ${res.message || '连接测试未通过'}`;
+        }
         ctx.toast('连接测试未通过，请检查下方提示', 'warn');
       }
     } catch (err) {

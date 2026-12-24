@@ -1400,105 +1400,212 @@ export async function exportMealsCSV() {
   return `\uFEFF${rows.join('\r\n')}`;
 }
 
-function loadImageFromBlob(fileOrBlob) {
+function isHeicLikeFile(fileOrBlob) {
+  const type = String(fileOrBlob?.type || '').toLowerCase();
+  const name = String(fileOrBlob?.name || '').toLowerCase();
+  return type.includes('heic') || type.includes('heif') || /\.heic$|\.heif$/.test(name);
+}
+
+function loadImageElementFromUrl(src) {
   return new Promise((resolve, reject) => {
     const img = new Image();
-    let objectUrl = null;
+    img.onload = async () => {
+      if (typeof img.decode === 'function') {
+        try {
+          await img.decode();
+        } catch (_) {
+          // Image already fired onload; decode() is best-effort
+        }
+      }
+      const w = img.naturalWidth || img.width || 0;
+      const h = img.naturalHeight || img.height || 0;
+      if (w <= 0 || h <= 0) {
+        reject(new Error('图片尺寸无效（0×0）'));
+        return;
+      }
+      resolve({ source: img, width: w, height: h });
+    };
+    img.onerror = () => reject(new Error('无法解析所选图片'));
+    img.src = src;
+  });
+}
 
-    const cleanup = () => {
-      if (objectUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+function readBlobAsDataUrl(fileOrBlob) {
+  return new Promise((resolve, reject) => {
+    if (typeof FileReader === 'undefined') {
+      reject(new Error('当前环境不支持读取图片文件'));
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string' && reader.result.length > 0) {
+        resolve(reader.result);
+      } else {
+        reject(new Error('读取图片内容为空'));
+      }
+    };
+    reader.onerror = () => reject(new Error('无法读取图片文件'));
+    reader.readAsDataURL(fileOrBlob);
+  });
+}
+
+async function decodeImageSource(fileOrBlob) {
+  // 1. Primary path: createImageBitmap (handles EXIF orientation & 12MP iOS photos with lower memory)
+  if (typeof createImageBitmap === 'function') {
+    let bitmap = null;
+    try {
+      try {
+        bitmap = await createImageBitmap(fileOrBlob, { imageOrientation: 'from-image' });
+      } catch (_) {
+        bitmap = await createImageBitmap(fileOrBlob);
+      }
+      if (bitmap && bitmap.width > 0 && bitmap.height > 0) {
+        return {
+          source: bitmap,
+          width: bitmap.width,
+          height: bitmap.height,
+          cleanup: () => {
+            try {
+              if (typeof bitmap.close === 'function') bitmap.close();
+            } catch (_) {}
+          },
+        };
+      }
+      if (bitmap && typeof bitmap.close === 'function') {
+        try {
+          bitmap.close();
+        } catch (_) {}
+      }
+    } catch (_) {
+      // Fall through cleanly to URL.createObjectURL / FileReader + Image
+    }
+  }
+
+  // 2. Fallback path A: URL.createObjectURL -> HTMLImageElement (revoke only after canvas draw)
+  if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+    let objectUrl = null;
+    try {
+      objectUrl = URL.createObjectURL(fileOrBlob);
+      const loaded = await loadImageElementFromUrl(objectUrl);
+      return {
+        ...loaded,
+        cleanup: () => {
+          if (objectUrl && typeof URL.revokeObjectURL === 'function') {
+            try {
+              URL.revokeObjectURL(objectUrl);
+            } catch (_) {}
+          }
+        },
+      };
+    } catch (_) {
+      if (objectUrl && typeof URL.revokeObjectURL === 'function') {
         try {
           URL.revokeObjectURL(objectUrl);
         } catch (_) {}
       }
-    };
-
-    img.onload = () => {
-      cleanup();
-      resolve(img);
-    };
-    img.onerror = () => {
-      cleanup();
-      // Fallback to FileReader if objectURL decoding failed
-      if (typeof FileReader !== 'undefined') {
-        const reader = new FileReader();
-        reader.onload = () => {
-          const fallbackImg = new Image();
-          fallbackImg.onload = () => resolve(fallbackImg);
-          fallbackImg.onerror = () => reject(new Error('无法解析所选图片'));
-          fallbackImg.src = reader.result;
-        };
-        reader.onerror = () => reject(new Error('无法读取图片文件'));
-        reader.readAsDataURL(fileOrBlob);
-      } else {
-        reject(new Error('无法解析所选图片'));
-      }
-    };
-
-    if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
-      objectUrl = URL.createObjectURL(fileOrBlob);
-      img.src = objectUrl;
-    } else if (typeof FileReader !== 'undefined') {
-      const reader = new FileReader();
-      reader.onload = () => {
-        img.src = reader.result;
-      };
-      reader.onerror = () => reject(new Error('无法读取图片文件'));
-      reader.readAsDataURL(fileOrBlob);
-    } else {
-      reject(new Error('当前环境不支持图片读取'));
     }
-  });
+  }
+
+  // 3. Fallback path B: FileReader -> DataURL -> HTMLImageElement
+  try {
+    const dataUrl = await readBlobAsDataUrl(fileOrBlob);
+    const loaded = await loadImageElementFromUrl(dataUrl);
+    return {
+      ...loaded,
+      cleanup: () => {},
+    };
+  } catch (_) {
+    if (isHeicLikeFile(fileOrBlob)) {
+      throw new Error('当前浏览器暂不支持该 HEIC 照片解码，请在 iPhone 相机设置选择「兼容性最好」或截图后重试');
+    }
+    throw new Error('无法解析所选照片（文件可能已损坏或格式不受支持），请重新拍照或改选 JPG/PNG 图片');
+  }
 }
 
 /**
  * Compresses an uploaded/captured image File or Blob client-side using Canvas.
+ * Hardened for iOS Safari / standalone PWA 12MP camera snapshots (JPEG/HEIC/PNG).
  * @param {File|Blob} fileOrBlob
  * @param {number} [maxDim=800]
  * @param {number} [quality=0.72]
  * @returns {Promise<{ dataUrl: string, base64: string, mimeType: string, width: number, height: number, sizeBytes: number }>}
  */
 export async function compressImageFile(fileOrBlob, maxDim = 800, quality = 0.72) {
-  if (!fileOrBlob) {
+  if (!fileOrBlob || typeof fileOrBlob !== 'object') {
     throw new Error('未提供有效的图片文件');
   }
-  const img = await loadImageFromBlob(fileOrBlob);
-  const srcW = img.naturalWidth || img.width || 1;
-  const srcH = img.naturalHeight || img.height || 1;
-
-  const limit = Math.max(64, Math.round(Number(maxDim) || 800));
-  const scale = Math.min(1, limit / Math.max(srcW, srcH));
-  const width = Math.max(1, Math.round(srcW * scale));
-  const height = Math.max(1, Math.round(srcH * scale));
-
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) {
-    throw new Error('无法初始化图片压缩画布');
+  if (typeof fileOrBlob.size === 'number' && fileOrBlob.size <= 0) {
+    throw new Error('所选图片文件为空，请重新拍照或选择照片');
+  }
+  const rawType = String(fileOrBlob.type || '').trim().toLowerCase();
+  if (rawType && !rawType.startsWith('image/') && rawType !== 'application/octet-stream') {
+    throw new Error(`不支持的文件格式（${rawType}），请选择 JPG、PNG 或 HEIC 照片`);
   }
 
-  // Paint white backdrop to avoid black borders on transparent PNG/WebP
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, width, height);
-  ctx.drawImage(img, 0, 0, width, height);
+  const decoded = await decodeImageSource(fileOrBlob);
+  const canvas = document.createElement('canvas');
 
-  const safeQuality = Math.max(0.1, Math.min(0.98, Number(quality) || 0.72));
-  const mimeType = 'image/jpeg';
-  const dataUrl = canvas.toDataURL(mimeType, safeQuality);
-  const commaIdx = dataUrl.indexOf(',');
-  const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
-  const sizeBytes = Math.round((base64.length * 3) / 4);
+  try {
+    const srcW = Number(decoded.width) || 0;
+    const srcH = Number(decoded.height) || 0;
+    if (srcW <= 0 || srcH <= 0) {
+      throw new Error('无法读取图片尺寸，请重新拍照或更换图片');
+    }
 
-  return {
-    dataUrl,
-    base64,
-    mimeType,
-    width,
-    height,
-    sizeBytes,
-  };
+    const parsedMax = Number(maxDim);
+    const limit = Math.max(64, Math.min(4096, Math.round(Number.isFinite(parsedMax) && parsedMax > 0 ? parsedMax : 800)));
+    const scale = Math.min(1, limit / Math.max(srcW, srcH));
+    const width = Math.max(1, Math.round(srcW * scale));
+    const height = Math.max(1, Math.round(srcH * scale));
+
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('无法初始化图片压缩画布，请刷新页面后重试');
+    }
+
+    // Paint white backdrop to avoid black borders on transparent PNG/WebP
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, width, height);
+    ctx.imageSmoothingEnabled = true;
+    if ('imageSmoothingQuality' in ctx) {
+      ctx.imageSmoothingQuality = 'high';
+    }
+    ctx.drawImage(decoded.source, 0, 0, width, height);
+
+    const parsedQuality = Number(quality);
+    const safeQuality = Math.max(
+      0.1,
+      Math.min(0.98, Number.isFinite(parsedQuality) && parsedQuality > 0 ? parsedQuality : 0.72)
+    );
+    const mimeType = 'image/jpeg';
+    const dataUrl = canvas.toDataURL(mimeType, safeQuality);
+
+    if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/') || dataUrl === 'data:,') {
+      throw new Error('图片压缩输出为空（设备内存受限或图片异常），请重新拍照或改选较小图片');
+    }
+    const commaIdx = dataUrl.indexOf(',');
+    const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
+    if (!base64) {
+      throw new Error('图片编码失败，请重试或更换照片');
+    }
+    const sizeBytes = Math.round((base64.length * 3) / 4);
+
+    return {
+      dataUrl,
+      base64,
+      mimeType,
+      width,
+      height,
+      sizeBytes,
+    };
+  } finally {
+    decoded.cleanup();
+    // Free backing canvas memory immediately (critical on iOS standalone PWAs)
+    canvas.width = 0;
+    canvas.height = 0;
+  }
 }
 
 /**
