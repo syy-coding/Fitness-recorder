@@ -23,6 +23,8 @@ import {
   analyzeMealPhoto,
   analyzePhotoOffline,
   listAvailableModels,
+  refineMealAnalysisWithChat,
+  refineItemsLocally,
   AI_PROVIDER_PRESETS,
   OFFLINE_MEAL_PRESETS,
   buildOfflinePresetItems,
@@ -40,6 +42,15 @@ const OIL_OPTIONS = [
   { val: 'light', label: '清淡少油' },
   { val: 'normal', label: '家常适中' },
   { val: 'heavy', label: '重油重酱' },
+];
+
+const CHAT_QUICK_CORRECTIONS = [
+  '只吃了一半',
+  '少油/水煮做法',
+  '外卖重油加酱',
+  '饮料是无糖的',
+  '份量偏小',
+  '没喝汤',
 ];
 
 const photoState = {
@@ -63,6 +74,11 @@ const photoState = {
   showQuickAiSetup: false,
   quickAiPresetId: '',
   quickAiKeyDraft: '',
+  // Conversational calorie correction state
+  chatHistory: [], // { role: 'user'|'assistant', text, deltaKcal?, prevKcal?, newKcal?, mode?, isError?, ts }
+  chatDraft: '',
+  chatLoading: false,
+  itemSnapshots: [], // stack of previous items arrays for 1-tap undo
 };
 
 function makeModelsScopeKey(provider, baseUrl = '') {
@@ -94,6 +110,25 @@ function makeDraftItem(raw, foodRef = null) {
         }
       : null,
   };
+}
+
+function cloneItemsSnapshot(items) {
+  return items.map((it) => ({
+    ...it,
+    _per100g: it._per100g ? { ...it._per100g } : null,
+  }));
+}
+
+function toPlainItems(items) {
+  return items.map((it) => ({
+    name: String(it.name || '').trim() || '未命名食物',
+    grams: Math.max(0, Math.round(numOrZero(it.grams))),
+    calories: Math.max(0, Math.round(numOrZero(it.calories))),
+    protein: Number(numOrZero(it.protein).toFixed(1)),
+    carbs: Number(numOrZero(it.carbs).toFixed(1)),
+    fat: Number(numOrZero(it.fat).toFixed(1)),
+    confidence: it.confidence || 'medium',
+  }));
 }
 
 function computeItemsTotals(items) {
@@ -145,6 +180,13 @@ function getPresetById(presetId) {
   };
 }
 
+function resetChatState() {
+  photoState.chatHistory = [];
+  photoState.chatDraft = '';
+  photoState.chatLoading = false;
+  photoState.itemSnapshots = [];
+}
+
 function resetPhotoDraft() {
   photoState.image = null;
   photoState.analyzing = false;
@@ -156,6 +198,30 @@ function resetPhotoDraft() {
   photoState.searchQuery = '';
   photoState.portionMultiplier = 1;
   photoState.oilLevel = 'normal';
+  resetChatState();
+}
+
+async function persistAiDiscoveryUpdates(ctx, liveAiConfig, res) {
+  if (!res || typeof res !== 'object') return false;
+  const hasNewModel = Boolean(res.resolvedModel && res.resolvedModel !== liveAiConfig.model);
+  const hasNewList = Array.isArray(res.availableModels) && res.availableModels.length > 0;
+  if (!hasNewModel && !hasNewList) return false;
+
+  const scope = makeModelsScopeKey(liveAiConfig.provider || 'gemini', liveAiConfig.baseUrl || '');
+  const nextAiConfig = {
+    ...liveAiConfig,
+    ...(res.resolvedModel ? { model: res.resolvedModel } : {}),
+    ...(hasNewList
+      ? {
+          availableModels: res.availableModels,
+          modelsScope: scope,
+          modelsFetchedAt: new Date().toISOString(),
+        }
+      : {}),
+  };
+  const updatedProfile = await saveProfile({ aiConfig: nextAiConfig });
+  ctx.setProfile(updatedProfile);
+  return true;
 }
 
 export async function renderPhotoView(container, ctx, options = {}) {
@@ -221,8 +287,14 @@ export async function renderPhotoView(container, ctx, options = {}) {
   }
 
   const totals = computeItemsTotals(photoState.items);
-  const isBusy = photoState.compressing || photoState.analyzing;
+  const isBusy = photoState.compressing || photoState.analyzing || photoState.chatLoading;
+  const isAiErrorResult = photoState.result?.mode === 'ai_error';
   const isOfflineResult = photoState.result?.mode === 'offline';
+  const isAiSuccessResult = photoState.result?.mode === 'ai';
+  const showNormalResultCard = Boolean(
+    photoState.image && !photoState.analyzing && !isAiErrorResult && (photoState.result || photoState.items.length > 0)
+  );
+  const showAiErrorCard = Boolean(photoState.image && !photoState.analyzing && isAiErrorResult);
 
   container.innerHTML = `
     <div class="view-stack">
@@ -241,11 +313,11 @@ export async function renderPhotoView(container, ctx, options = {}) {
 
       <!-- Transparent Mode Banner + Live Model Refresh / Switcher -->
       ${
-        isOnline && hasApiKey
+        hasApiKey
           ? `<div class="mode-banner mode-banner-ai mode-banner-col">
                <div class="mode-banner-top-row">
                  <div class="mode-banner-text">
-                   <strong>✨ AI 视觉估卡（${escapeHtml(providerShortName)}）</strong>
+                   <strong>✨ AI 视觉估卡（${escapeHtml(providerShortName)}）${!isOnline ? ' · 离线' : ''}</strong>
                    <span>当前模型：<code class="inline-model-code">${escapeHtml(activeModel)}</code></span>
                  </div>
                  <div class="mode-banner-actions">
@@ -280,8 +352,8 @@ export async function renderPhotoView(container, ctx, options = {}) {
                  <strong>${isOnline ? '📱 当前为离线初估模式（未配置 AI Key）' : '✈️ 当前处于离线模式'}</strong>
                  <span>${
                    isOnline
-                     ? '拍完即出离线餐型初估，也可 30 秒填入免费 AI Key 开启真正看图识菜（0 元服务器成本）。'
-                     : '拍完即出离线餐型初估 + 快速微调，也可暂存队列待联网后用 AI 精算。'
+                     ? '拍完即出离线餐型初估，也可 30 秒填入免费 AI Key 开启真正看图识菜与对话纠偏（0 元成本）。'
+                     : '拍完即出离线餐型初估 + 快速指令微调，也可暂存队列待联网后用 AI 精算。'
                  }</span>
                </div>
                ${
@@ -302,7 +374,7 @@ export async function renderPhotoView(container, ctx, options = {}) {
                  !photoState.showQuickAiSetup
                    ? `<button type="button" class="quick-ai-teaser" id="btn-expand-quick-ai">
                         <div class="quick-ai-teaser-left">
-                          <strong>✨ 开启真正 AI 看图估卡（0 元免费）</strong>
+                          <strong>✨ 开启真正 AI 看图估卡 + 对话更正（0 元免费）</strong>
                           <span>支持智谱 GLM-4V-Flash（国内免翻墙免费）与 Google Gemini</span>
                         </div>
                         <span class="quick-ai-teaser-cta">去填写 ›</span>
@@ -364,7 +436,7 @@ export async function renderPhotoView(container, ctx, options = {}) {
             ? `<div class="photo-dropzone">
                  <div class="photo-dropzone-icon" aria-hidden="true">📸</div>
                  <h2 class="photo-dropzone-title">拍下这一餐，自动估算卡路里</h2>
-                 <p class="photo-dropzone-desc">拍照或选图后立即自动出估卡结果，照片自动本地压缩保存</p>
+                 <p class="photo-dropzone-desc">拍照或选图后立即自动出估卡结果，并支持对话更正偏差</p>
                  <div class="photo-capture-btns">
                    <label for="photo-camera-input" class="btn btn-primary ${isBusy ? 'is-disabled' : ''}" role="button">
                      📷 拍照分析
@@ -394,57 +466,102 @@ export async function renderPhotoView(container, ctx, options = {}) {
                      ? `<div class="analyzing-box">
                           <div class="analyzing-spinner" aria-hidden="true"></div>
                           <div>
-                            <strong>${isOnline && hasApiKey ? `正在调用 AI 视觉识别（${escapeHtml(activeModel)}）…` : '正在本地分析照片并生成热量初估…'}</strong>
-                            <p class="text-muted">若当前模型不可用将自动发现并切换可用模型</p>
+                            <strong>${hasApiKey ? `正在调用 AI 视觉识别（${escapeHtml(activeModel)}）…` : '正在本地分析照片并生成热量初估…'}</strong>
+                            <p class="text-muted">${hasApiKey ? '含断网唤醒重试与多模型自动容错，请稍候' : '估算克重、热量与宏量营养素，请稍候'}</p>
                           </div>
                         </div>`
-                     : `<div class="photo-reanalyze-row">
-                          <button type="button" class="btn btn-secondary btn-sm btn-block" id="btn-run-analyze">
-                            🔍 ${isOnline && hasApiKey ? `重新用 ${escapeHtml(activeModel)} 识别` : '重新分析照片'}
-                          </button>
-                        </div>`
+                     : !showAiErrorCard
+                       ? `<div class="photo-reanalyze-row">
+                            <button type="button" class="btn btn-secondary btn-sm btn-block" id="btn-run-analyze">
+                              🔍 ${hasApiKey ? `重新用 ${escapeHtml(activeModel)} AI 识别` : '重新分析照片'}
+                            </button>
+                          </div>`
+                       : ''
                  }
                </div>`
         }
       </section>
 
-      <!-- Analysis Result & Editable Food Composer -->
+      <!-- Dedicated AI Error Recovery Card (NEVER silently hijacks API-key users into offline presets!) -->
       ${
-        photoState.image && !photoState.analyzing && (photoState.result || photoState.items.length > 0)
+        showAiErrorCard
+          ? `<section class="card ai-error-card" id="photo-result-section">
+               <div class="card-header">
+                 <div>
+                   <h2 class="card-title">⚠️ AI 识别未能完成</h2>
+                   <span class="card-sub-hint">已保留你的照片，未擅自切换为离线固定模板</span>
+                 </div>
+                 <span class="badge badge-danger">AI 请求失败</span>
+               </div>
+
+               <p class="ai-error-message">${escapeHtml(photoState.result.errorMessage || photoState.result.errorFallbackReason || 'AI 视觉接口暂未响应，请重试或切换模型。')}</p>
+
+               ${
+                 photoState.result.technicalDetail || photoState.result.attemptedModels?.length
+                   ? `<details class="ai-error-details">
+                        <summary>查看诊断信息（尝试模型与错误原因）</summary>
+                        <div class="ai-error-details-body">
+                          ${
+                            photoState.result.attemptedModels?.length
+                              ? `<div><strong>已自动尝试模型：</strong>${escapeHtml(photoState.result.attemptedModels.join(' → '))}</div>`
+                              : ''
+                          }
+                          ${
+                            photoState.result.technicalDetail
+                              ? `<div><strong>技术详情：</strong><code>${escapeHtml(photoState.result.technicalDetail)}</code></div>`
+                              : ''
+                          }
+                        </div>
+                      </details>`
+                   : ''
+               }
+
+               <div class="ai-error-actions">
+                 <button type="button" class="btn btn-primary btn-block" id="btn-ai-retry">
+                   🔄 立即重试 AI 识别
+                 </button>
+                 <button type="button" class="btn btn-secondary btn-block" id="btn-ai-switch-retry" ${photoState.fetchingModels ? 'disabled' : ''}>
+                   ${photoState.fetchingModels ? '正在获取可用模型…' : '🔄 更新 / 换模型重试'}
+                 </button>
+                 <div class="grid-2">
+                   <button type="button" class="btn btn-secondary btn-sm" id="btn-ai-err-queue">
+                     📥 暂存队列稍后识别
+                   </button>
+                   <button type="button" class="btn btn-ghost btn-sm" id="btn-ai-err-offline">
+                     改用离线餐型估算
+                   </button>
+                 </div>
+               </div>
+             </section>`
+          : ''
+      }
+
+      <!-- Analysis Result + Conversational Refinement + Editable Food Composer -->
+      ${
+        showNormalResultCard
           ? `<section class="card photo-result-card" id="photo-result-section">
                <div class="card-header">
                  <div>
                    <h2 class="card-title">热量估算与成分清单</h2>
-                   <span class="card-sub-hint">点击下方数值可直接微调克重、热量与营养素</span>
+                   <span class="card-sub-hint">可对话直接纠正偏差，或点击下方数值精细微调</span>
                  </div>
                  ${
-                   photoState.result?.mode === 'ai'
+                   isAiSuccessResult
                      ? `<span class="badge badge-success">✨ AI 识别${photoState.result.resolvedModel ? ` · ${escapeHtml(photoState.result.resolvedModel)}` : ''}</span>`
                      : '<span class="badge badge-warn">📱 离线初估</span>'
                  }
                </div>
 
+               <!-- Non-intrusive model auto-switch notice when AI self-healed -->
                ${
-                 photoState.result?.errorFallbackReason
-                   ? `<div class="fallback-alert">
-                        <div class="fallback-alert-text">
-                          <strong>AI 识别未完成，已自动生成离线初估</strong>
-                          <p>${escapeHtml(photoState.result.errorFallbackReason)}</p>
-                        </div>
-                        <div class="fallback-alert-actions">
-                          ${
-                            isOnline && hasApiKey
-                              ? `<button type="button" class="btn btn-primary btn-sm" id="btn-fallback-refresh-models">🔄 更新可用模型</button>`
-                              : ''
-                          }
-                          <button type="button" class="btn btn-secondary btn-sm" id="btn-fallback-queue">📥 暂存队列</button>
-                          <button type="button" class="btn btn-ghost btn-sm" id="btn-fallback-ai-cfg">检查 AI 配置</button>
-                        </div>
+                 isAiSuccessResult && photoState.result.modelSwitchedFrom && photoState.result.resolvedModel && photoState.result.modelSwitchedFrom !== photoState.result.resolvedModel
+                   ? `<div class="ai-switched-notice">
+                        ⚡ <strong>${escapeHtml(photoState.result.modelSwitchedFrom)}</strong> ${escapeHtml(photoState.result.switchReason || '不可用/受限')}，已自动切换为 <strong>${escapeHtml(photoState.result.resolvedModel)}</strong> 完成识别并保存。
                       </div>`
                    : ''
                }
 
-               <!-- Interactive Offline Instant Estimator Controls -->
+               <!-- AI Summary or Offline Hero -->
                ${
                  isOfflineResult
                    ? `<div class="offline-estimator-panel">
@@ -456,10 +573,12 @@ export async function renderPhotoView(container, ctx, options = {}) {
                             ${
                               isOnline && !hasApiKey
                                 ? `<button type="button" class="btn btn-primary btn-sm" id="btn-offline-open-ai">✨ 开启 AI 精算</button>`
-                                : ''
+                                : (hasApiKey
+                                    ? `<button type="button" class="btn btn-primary btn-sm" id="btn-offline-try-ai">✨ 切回 AI 识别</button>`
+                                    : '')
                             }
                           </div>
-                          <p class="offline-hero-sub">可一键切换餐型、份量与油盐程度；填入免费 AI Key 后即可开启真正看图识菜。</p>
+                          <p class="offline-hero-sub">可一键切换餐型、份量与油盐程度，或直接用下方快捷指令纠偏。</p>
                         </div>
 
                         <div class="tuning-block">
@@ -534,6 +653,86 @@ export async function renderPhotoView(container, ctx, options = {}) {
                          : ''
                      )
                }
+
+               <!-- 💬 Conversational AI Calorie Correction Panel (prominently placed BEFORE detailed item inputs!) -->
+               <div class="chat-refine-box" id="photo-chat-box">
+                 <div class="chat-refine-header">
+                   <div class="chat-refine-title-wrap">
+                     <h3 class="chat-refine-title">💬 对话更正估算</h3>
+                     <span class="badge ${isOnline && hasApiKey ? 'badge-success' : 'badge-warn'}">
+                       ${isOnline && hasApiKey ? 'AI 结合原图重算' : '离线快捷指令'}
+                     </span>
+                   </div>
+                   ${
+                     photoState.itemSnapshots.length > 0
+                       ? `<button type="button" class="btn btn-ghost btn-sm chat-undo-btn" id="btn-chat-undo" ${photoState.chatLoading ? 'disabled' : ''}>↩️ 撤销上次调整</button>`
+                       : ''
+                   }
+                 </div>
+
+                 <div class="chat-quick-chips" id="photo-chat-quick-chips">
+                   ${CHAT_QUICK_CORRECTIONS.map(
+                     (phrase) => `<button type="button" class="chip chat-quick-chip" data-chat-quick="${escapeHtml(phrase)}" ${photoState.chatLoading ? 'disabled' : ''}>${escapeHtml(phrase)}</button>`
+                   ).join('')}
+                 </div>
+
+                 ${
+                   photoState.chatHistory.length > 0 || photoState.chatLoading
+                     ? `<div class="chat-messages" id="photo-chat-messages">
+                          ${photoState.chatHistory
+                            .map((msg) => {
+                              if (msg.role === 'user') {
+                                return `
+                                  <div class="chat-row chat-row-user">
+                                    <div class="chat-bubble chat-bubble-user">${escapeHtml(msg.text)}</div>
+                                  </div>
+                                `;
+                              }
+                              const hasDelta = Number.isFinite(msg.prevKcal) && Number.isFinite(msg.newKcal) && msg.prevKcal !== msg.newKcal;
+                              const deltaSign = msg.deltaKcal > 0 ? '+' : '';
+                              const deltaClass = msg.deltaKcal < 0 ? 'delta-down' : 'delta-up';
+                              return `
+                                <div class="chat-row chat-row-ai">
+                                  <div class="chat-bubble chat-bubble-ai ${msg.isError ? 'chat-bubble-error' : ''}">
+                                    <div class="chat-bubble-text">${escapeHtml(msg.text)}</div>
+                                    ${
+                                      hasDelta
+                                        ? `<div class="chat-delta-pill tabular-nums ${deltaClass}">
+                                             ${Math.round(msg.prevKcal)} → ${Math.round(msg.newKcal)} kcal (${deltaSign}${Math.round(msg.deltaKcal)})
+                                           </div>`
+                                        : ''
+                                    }
+                                    ${
+                                      msg.mode === 'local' && !msg.isError
+                                        ? '<div class="chat-mode-tag">本地规则快捷微调</div>'
+                                        : ''
+                                    }
+                                  </div>
+                                </div>
+                              `;
+                            })
+                            .join('')}
+                          ${
+                            photoState.chatLoading
+                              ? `<div class="chat-row chat-row-ai">
+                                   <div class="chat-bubble chat-bubble-ai chat-bubble-loading">
+                                     <span class="analyzing-spinner spinner-xs" aria-hidden="true"></span>
+                                     <span>${isOnline && hasApiKey ? 'AI 正在结合原图重新核算…' : '正在按你的说明微调估算…'}</span>
+                                   </div>
+                                 </div>`
+                              : ''
+                          }
+                        </div>`
+                     : ''
+                 }
+
+                 <form class="chat-input-row" id="photo-chat-form">
+                   <input type="text" id="photo-chat-input" class="input chat-input" value="${escapeHtml(photoState.chatDraft)}" placeholder="哪里估不准直接说，如：米饭只吃一半、那是无糖美式、底还有个卤蛋…" autocomplete="off" ${photoState.chatLoading ? 'disabled' : ''}>
+                   <button type="submit" class="btn btn-primary btn-sm chat-send-btn" id="btn-chat-send" ${photoState.chatLoading ? 'disabled' : ''}>
+                     ${photoState.chatLoading ? '核算中…' : '发送更正'}
+                   </button>
+                 </form>
+               </div>
 
                <!-- Editable Items -->
                <div class="detected-items-list" id="photo-items-list">
@@ -702,43 +901,40 @@ export async function renderPhotoView(container, ctx, options = {}) {
     if (saveBtn) saveBtn.disabled = photoState.items.length === 0;
   };
 
-  // Run Analysis (auto-heals 404 models and persists resolvedModel + availableModels!)
+  // Run Analysis (NEVER silently hijacks API-key users into offline presets on AI failure!)
   const runAnalysis = async (forceOffline = false) => {
     if (!photoState.image || photoState.analyzing) return;
     photoState.analyzing = true;
+    resetChatState();
     await renderPhotoView(container, ctx);
 
+    const liveAiConfig = ctx.profile?.aiConfig || {};
+    const liveHasKey = Boolean(liveAiConfig.apiKey && liveAiConfig.apiKey.trim());
+
     try {
-      const liveAiConfig = ctx.profile?.aiConfig || {};
       const res = forceOffline
         ? await analyzePhotoOffline(photoState.image.dataUrl)
         : await analyzeMealPhoto(photoState.image, liveAiConfig);
 
       photoState.result = res;
 
-      if (res.mode === 'ai') {
-        // Persist auto-healed resolvedModel and/or discovered availableModels!
-        const hasNewModel = Boolean(res.resolvedModel && res.resolvedModel !== liveAiConfig.model);
-        const hasNewList = Array.isArray(res.availableModels) && res.availableModels.length > 0;
-        if (hasNewModel || hasNewList) {
-          const scope = makeModelsScopeKey(liveAiConfig.provider || 'gemini', liveAiConfig.baseUrl || '');
-          const nextAiConfig = {
-            ...liveAiConfig,
-            ...(res.resolvedModel ? { model: res.resolvedModel } : {}),
-            ...(hasNewList
-              ? {
-                  availableModels: res.availableModels,
-                  modelsScope: scope,
-                  modelsFetchedAt: new Date().toISOString(),
-                }
-              : {}),
-          };
-          const updatedProfile = await saveProfile({ aiConfig: nextAiConfig });
-          ctx.setProfile(updatedProfile);
-        }
-
+      if (res.mode === 'ai_error') {
+        await persistAiDiscoveryUpdates(ctx, liveAiConfig, res);
+        photoState.items = [];
+        ctx.toast('AI 识别未能完成，可一键重试或切换可用模型', 'warn');
+      } else if (res.mode === 'ai') {
+        await persistAiDiscoveryUpdates(ctx, liveAiConfig, res);
         photoState.items = Array.isArray(res.items) ? res.items.map((it) => makeDraftItem(it)) : [];
+        const finalTotal = Math.round(computeItemsTotals(photoState.items).calories);
+        if (res.modelSwitchedFrom && res.resolvedModel && res.modelSwitchedFrom !== res.resolvedModel) {
+          ctx.toast(`${res.modelSwitchedFrom} 不可用，已自动切换为 ${res.resolvedModel} 并保存`, 'success');
+        } else if (photoState.items.length > 0) {
+          ctx.toast(`AI 已识别 ${photoState.items.length} 种食物，共约 ${finalTotal} kcal`, 'success');
+        } else {
+          ctx.toast('AI 未在照片中识别到明显食物，可对话补充或手动添加', 'info');
+        }
       } else {
+        // Explicit offline mode or no API key configured
         const presetId = res.matchedPresetId || OFFLINE_MEAL_PRESETS[0]?.id || 'rice_box';
         photoState.offlinePresetId = presetId;
         photoState.portionMultiplier = Number(res.portionMultiplier) || 1;
@@ -754,32 +950,39 @@ export async function renderPhotoView(container, ctx, options = {}) {
           );
           photoState.items = (built.items || []).map((it) => makeDraftItem(it));
         }
-      }
-
-      const finalTotal = Math.round(computeItemsTotals(photoState.items).calories);
-      if (res.mode === 'ai' && res.modelSwitchedFrom && res.resolvedModel && res.modelSwitchedFrom !== res.resolvedModel) {
-        ctx.toast(`${res.modelSwitchedFrom} 不可用，已自动切换为 ${res.resolvedModel} 并保存`, 'success');
-      } else if (res.mode === 'ai' && photoState.items.length > 0) {
-        ctx.toast(`AI 已识别 ${photoState.items.length} 种食物，共约 ${finalTotal} kcal`, 'success');
-      } else if (res.errorFallbackReason) {
-        ctx.toast(`AI 调用未成功，已为你生成离线初估（约 ${finalTotal} kcal）`, 'warn');
-      } else {
-        ctx.toast(`已生成离线初估约 ${finalTotal} kcal，可按餐型与份量一键微调`, 'info');
+        const finalTotal = Math.round(computeItemsTotals(photoState.items).calories);
+        ctx.toast(`已生成离线初估约 ${finalTotal} kcal，可切换餐型或对话微调`, 'info');
       }
     } catch (err) {
-      const built = buildOfflinePresetItems(photoState.offlinePresetId, photoState.portionMultiplier, photoState.oilLevel);
-      photoState.result = {
-        mode: 'offline',
-        provider: 'offline',
-        matchedPresetId: photoState.offlinePresetId,
-        items: built.items,
-        totalCalories: built.totalCalories,
-        summary: '已切换为本地离线餐型初估，可直接微调份量后保存。',
-        tips: '在上方配置免费 AI Key 可开启自动识菜。',
-        errorFallbackReason: err?.message || '分析遇到异常',
-      };
-      photoState.items = (built.items || []).map((it) => makeDraftItem(it));
-      ctx.toast(`分析遇到问题，已生成离线初估：${err?.message || '请重试'}`, 'warn');
+      if (!forceOffline && liveHasKey) {
+        photoState.result = {
+          mode: 'ai_error',
+          provider: liveAiConfig.provider || 'gemini',
+          items: [],
+          totalCalories: 0,
+          summary: '',
+          tips: '',
+          errorMessage: `AI 识别请求出现异常：${err?.message || '请稍后重试'}`,
+          technicalDetail: err?.message || String(err),
+          retryable: true,
+          attemptedModels: [liveAiConfig.model || ''],
+        };
+        photoState.items = [];
+        ctx.toast('AI 识别请求异常，请点击重试或换模型', 'warn');
+      } else {
+        const built = buildOfflinePresetItems(photoState.offlinePresetId, photoState.portionMultiplier, photoState.oilLevel);
+        photoState.result = {
+          mode: 'offline',
+          provider: 'offline',
+          matchedPresetId: photoState.offlinePresetId,
+          items: built.items,
+          totalCalories: built.totalCalories,
+          summary: '已切换为本地离线餐型初估，可直接微调份量后保存。',
+          tips: '在上方配置免费 AI Key 可开启自动识菜。',
+        };
+        photoState.items = (built.items || []).map((it) => makeDraftItem(it));
+        ctx.toast(`已生成离线初估：${err?.message || '请检查并微调'}`, 'warn');
+      }
     } finally {
       photoState.analyzing = false;
       await renderPhotoView(container, ctx);
@@ -787,18 +990,18 @@ export async function renderPhotoView(container, ctx, options = {}) {
     }
   };
 
-  // Refresh available models right from the Photo page
-  const refreshModelsInline = async () => {
+  // Refresh available models right from the Photo page (optionally switch to next available model!)
+  const refreshModelsInline = async ({ pickAlternativeIfSame = false } = {}) => {
     const liveAiConfig = ctx.profile?.aiConfig || {};
     if (!liveAiConfig.apiKey?.trim()) {
       ctx.toast('请先填写 API Key', 'warn');
-      return;
+      return false;
     }
     if (!navigator.onLine) {
       ctx.toast('当前离线，联网后可更新可用模型列表', 'warn');
-      return;
+      return false;
     }
-    if (photoState.fetchingModels) return;
+    if (photoState.fetchingModels) return false;
 
     photoState.fetchingModels = true;
     await renderPhotoView(container, ctx);
@@ -807,10 +1010,16 @@ export async function renderPhotoView(container, ctx, options = {}) {
       const res = await listAvailableModels(liveAiConfig);
       if (res.ok && Array.isArray(res.models) && res.models.length > 0) {
         const scope = makeModelsScopeKey(liveAiConfig.provider || 'gemini', liveAiConfig.baseUrl || '');
-        const currentExists = res.models.some((m) => m.id === liveAiConfig.model);
-        const switched = !currentExists && Boolean(res.recommendedModel);
-        const nextModel = switched ? res.recommendedModel : (liveAiConfig.model || res.recommendedModel || res.models[0].id);
+        const curModel = liveAiConfig.model || '';
+        const currentExists = res.models.some((m) => m.id === curModel);
+        let nextModel = currentExists ? curModel : (res.recommendedModel || res.models[0].id);
 
+        if (pickAlternativeIfSame && nextModel === curModel && res.models.length > 1) {
+          const curIdx = res.models.findIndex((m) => m.id === curModel);
+          nextModel = res.models[(curIdx + 1) % res.models.length].id;
+        }
+
+        const switched = nextModel !== curModel;
         const updated = await saveProfile({
           aiConfig: {
             ...liveAiConfig,
@@ -824,30 +1033,162 @@ export async function renderPhotoView(container, ctx, options = {}) {
         photoState.showModelSwitcher = true;
         ctx.toast(
           switched
-            ? `已更新 ${res.models.length} 个可用模型，并自动切换为 ${nextModel}`
+            ? `已更新 ${res.models.length} 个可用模型，并切换为 ${nextModel}`
             : `已更新 ${res.models.length} 个可用模型（当前：${nextModel}）`,
           'success'
         );
-      } else {
-        ctx.toast(res.message || '未能拉取模型列表，请检查 Key 或前往设置', 'warn');
+        return true;
       }
+
+      ctx.toast(res.message || '未能拉取模型列表，请检查 Key 或前往设置', 'warn');
+      return false;
     } catch (err) {
       ctx.toast(`更新模型列表失败：${err?.message || '网络异常'}`, 'warn');
+      return false;
     } finally {
       photoState.fetchingModels = false;
       await renderPhotoView(container, ctx);
     }
   };
 
-  container.querySelector('#btn-photo-refresh-models')?.addEventListener('click', refreshModelsInline);
-  container.querySelector('#btn-fallback-refresh-models')?.addEventListener('click', async () => {
-    await refreshModelsInline();
-    if (photoState.image && ctx.profile?.aiConfig?.apiKey?.trim()) {
+  // Conversational Calorie Correction Flow
+  const sendChatCorrection = async (rawText) => {
+    const text = String(rawText || '').trim();
+    if (!text || photoState.chatLoading) return;
+
+    const currentPlainItems = toPlainItems(photoState.items);
+    const prevKcal = Math.round(computeItemsTotals(photoState.items).calories);
+
+    // Save snapshot for 1-tap undo (cap at 10)
+    photoState.itemSnapshots.push(cloneItemsSnapshot(photoState.items));
+    if (photoState.itemSnapshots.length > 10) {
+      photoState.itemSnapshots.shift();
+    }
+
+    const priorTurns = photoState.chatHistory
+      .filter((m) => !m.isError)
+      .slice(-8)
+      .map((m) => ({ role: m.role, text: m.text }));
+
+    photoState.chatHistory.push({
+      role: 'user',
+      text,
+      ts: Date.now(),
+    });
+    photoState.chatDraft = '';
+    photoState.chatLoading = true;
+    await renderPhotoView(container, ctx);
+
+    const scrollChatToBottom = () => {
+      const list = container.querySelector('#photo-chat-messages');
+      if (list) list.scrollTop = list.scrollHeight;
+    };
+    scrollChatToBottom();
+
+    const liveAiConfig = ctx.profile?.aiConfig || {};
+    let res = null;
+    try {
+      res = await refineMealAnalysisWithChat(
+        {
+          photo: photoState.image,
+          currentItems: currentPlainItems,
+          chatHistory: priorTurns,
+          userMessage: text,
+        },
+        liveAiConfig
+      );
+    } catch (err) {
+      // If offline/no-key unexpected error, try local rules as safe fallback
+      if (!liveAiConfig.apiKey?.trim()) {
+        res = refineItemsLocally(currentPlainItems, text);
+      } else {
+        res = {
+          ok: false,
+          mode: 'error',
+          reply: '',
+          error: `对话更正失败：${err?.message || '网络异常，请重试'}`,
+          items: currentPlainItems,
+          totalCalories: prevKcal,
+        };
+      }
+    }
+
+    try {
+      if (res && res.ok && Array.isArray(res.items)) {
+        await persistAiDiscoveryUpdates(ctx, liveAiConfig, res);
+
+        photoState.items = res.items.map((it) => makeDraftItem(it));
+        const newKcal = Math.round(computeItemsTotals(photoState.items).calories);
+        const deltaKcal = newKcal - prevKcal;
+
+        if (!photoState.result) {
+          photoState.result = {
+            mode: res.mode === 'ai' ? 'ai' : 'offline',
+            provider: res.mode === 'ai' ? (liveAiConfig.provider || 'gemini') : 'offline',
+            items: res.items,
+            totalCalories: newKcal,
+            summary: res.summary || '',
+            tips: res.tips || '',
+          };
+        } else {
+          photoState.result = {
+            ...photoState.result,
+            ...(res.mode === 'ai' ? { mode: 'ai', resolvedModel: res.resolvedModel || photoState.result.resolvedModel } : {}),
+            ...(res.summary ? { summary: res.summary } : {}),
+            ...(res.tips ? { tips: res.tips } : {}),
+            totalCalories: newKcal,
+          };
+        }
+
+        photoState.chatHistory.push({
+          role: 'assistant',
+          text: res.reply || `已按你的说明更新估算为 ${newKcal} kcal`,
+          deltaKcal,
+          prevKcal,
+          newKcal,
+          mode: res.mode || 'ai',
+          ts: Date.now(),
+        });
+
+        const deltaHint = deltaKcal !== 0 ? `（${deltaKcal > 0 ? '+' : ''}${deltaKcal}）` : '';
+        ctx.toast(`已按你的说明更新估算：${newKcal} kcal${deltaHint}`, 'success');
+      } else {
+        // Restore unused undo snapshot on failed correction
+        photoState.itemSnapshots.pop();
+        if (res?.availableModels?.length) {
+          await persistAiDiscoveryUpdates(ctx, liveAiConfig, res);
+        }
+        const errMsg = res?.error || res?.reply || '未能完成更正，请换一种说法重试或直接修改下方数值';
+        photoState.chatHistory.push({
+          role: 'assistant',
+          text: errMsg,
+          isError: true,
+          mode: res?.mode || 'error',
+          ts: Date.now(),
+        });
+        ctx.toast(errMsg, 'warn');
+      }
+    } finally {
+      photoState.chatLoading = false;
+      await renderPhotoView(container, ctx);
+      scrollChatToBottom();
+    }
+  };
+
+  // Bind AI Error Recovery Card Buttons
+  container.querySelector('#btn-ai-retry')?.addEventListener('click', () => runAnalysis(false));
+  container.querySelector('#btn-ai-switch-retry')?.addEventListener('click', async () => {
+    const ok = await refreshModelsInline({ pickAlternativeIfSame: true });
+    if (ok && photoState.image) {
       await runAnalysis(false);
     }
   });
+  container.querySelector('#btn-ai-err-offline')?.addEventListener('click', () => runAnalysis(true));
+  container.querySelector('#btn-offline-try-ai')?.addEventListener('click', () => runAnalysis(false));
 
-  // Inline model dropdown switch right on Photo banner
+  // Bind Photo Banner Model Refresh & Switcher
+  container.querySelector('#btn-photo-refresh-models')?.addEventListener('click', () => refreshModelsInline());
+
   container.querySelector('#photo-model-select')?.addEventListener('change', async (e) => {
     const chosenModel = e.target.value;
     if (!chosenModel) return;
@@ -861,6 +1202,38 @@ export async function renderPhotoView(container, ctx, options = {}) {
     ctx.setProfile(updated);
     ctx.toast(`已切换 AI 模型为 ${chosenModel}`, 'success');
     await renderPhotoView(container, ctx);
+  });
+
+  // Bind Conversational Refinement Controls
+  const chatInputEl = container.querySelector('#photo-chat-input');
+  chatInputEl?.addEventListener('input', () => {
+    photoState.chatDraft = chatInputEl.value;
+  });
+
+  container.querySelector('#photo-chat-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const val = chatInputEl ? chatInputEl.value : photoState.chatDraft;
+    sendChatCorrection(val);
+  });
+
+  container.querySelector('#photo-chat-quick-chips')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-chat-quick]');
+    if (!btn || photoState.chatLoading) return;
+    sendChatCorrection(btn.dataset.chatQuick);
+  });
+
+  container.querySelector('#btn-chat-undo')?.addEventListener('click', () => {
+    if (!photoState.itemSnapshots.length || photoState.chatLoading) return;
+    const prevSnapshot = photoState.itemSnapshots.pop();
+    if (prevSnapshot) {
+      photoState.items = prevSnapshot;
+      const restoredKcal = Math.round(computeItemsTotals(photoState.items).calories);
+      if (photoState.result) {
+        photoState.result = { ...photoState.result, totalCalories: restoredKcal };
+      }
+      ctx.toast(`已撤销上次对话调整，恢复为 ${restoredKcal} kcal`, 'info');
+      renderPhotoView(container, ctx);
+    }
   });
 
   // Meal type switcher
@@ -879,7 +1252,6 @@ export async function renderPhotoView(container, ctx, options = {}) {
   const goToAiSettings = () => ctx.navigateTo('settings', { focusAi: true });
   container.querySelector('#photo-goto-ai-cfg')?.addEventListener('click', goToAiSettings);
   container.querySelector('#photo-goto-ai-cfg-2')?.addEventListener('click', goToAiSettings);
-  container.querySelector('#btn-fallback-ai-cfg')?.addEventListener('click', goToAiSettings);
 
   // Inline Free AI Quick-Setup toggles & actions
   const openQuickAiSetup = () => {
@@ -1019,6 +1391,7 @@ export async function renderPhotoView(container, ctx, options = {}) {
     photoState.items = [];
     photoState.activePendingId = null;
     photoState.compressing = false;
+    resetChatState();
 
     // Immediately auto-estimate calories upon photo capture/selection!
     await runAnalysis(false);
@@ -1102,7 +1475,7 @@ export async function renderPhotoView(container, ctx, options = {}) {
   };
 
   container.querySelector('#btn-save-pending')?.addEventListener('click', saveCurrentToPending);
-  container.querySelector('#btn-fallback-queue')?.addEventListener('click', saveCurrentToPending);
+  container.querySelector('#btn-ai-err-queue')?.addEventListener('click', saveCurrentToPending);
 
   // Editable item inputs (live update without losing focus!)
   const itemsListEl = container.querySelector('#photo-items-list');
@@ -1344,6 +1717,7 @@ export async function renderPhotoView(container, ctx, options = {}) {
     photoState.result = null;
     photoState.items = [];
     photoState.activePendingId = pq.id;
+    resetChatState();
     if (pq.date) {
       ctx.state.selectedDate = pq.date;
     }

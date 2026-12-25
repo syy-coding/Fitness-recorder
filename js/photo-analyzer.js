@@ -1,13 +1,18 @@
 /**
- * Photo Calorie Analysis Module (Zero-Build Vanilla ESM)
+ * Photo Calorie Analysis & Conversational Refinement Module (Zero-Build Vanilla ESM)
  *
  * Mode A: Online Free-Tier AI Vision (BYOK, $0 backend)
- *   - Google Gemini API direct browser HTTPS POST (gemini-2.5-flash with thinkingBudget: 0 + fallback to gemini-2.0-flash)
- *   - OpenAI-compatible Vision API (/chat/completions): Zhipu GLM-4V-Flash (mainland China direct), SiliconFlow, OpenRouter, etc.
- * Mode B: 100% Offline Photo Analyzer
+ *   - Google Gemini direct browser HTTPS POST with iOS network-wake retry,
+ *     live model discovery (/v1beta/models), and 4-model self-healing across 404/429/503/JSON errors.
+ *   - OpenAI-compatible Vision API (/chat/completions): Zhipu GLM-4V-Flash (mainland China direct),
+ *     SiliconFlow, OpenRouter, etc.
+ *   - Multi-turn conversational calorie refinement (`refineMealAnalysisWithChat`) re-evaluating
+ *     the meal photo + current item breakdown + user corrections.
+ *   - Never silently dumps API-key users into offline estimates on AI failure (`mode: 'ai_error'`).
+ * Mode B: 100% Offline Photo Analyzer & Local Quick-Correction Rules
  *   - On-device Canvas HSV color-region & brightness analysis (honestly labeled as offline estimate)
- *   - Auto-matches a realistic meal archetype from OFFLINE_MEAL_PRESETS so taking a photo immediately produces
- *     a non-zero, editable calorie estimate, plus dynamic quick-pick suggestions from local FOOD_DB.
+ *   - Realistic meal archetypes (`OFFLINE_MEAL_PRESETS`) + local `FOOD_DB` quick picks
+ *   - Deterministic Chinese local refinement helper (`refineItemsLocally`)
  */
 
 import { FOOD_DB, computeFoodNutrition } from './food-db.js';
@@ -16,6 +21,8 @@ const AI_REQUEST_TIMEOUT_MS = 45000;
 const TEST_REQUEST_TIMEOUT_MS = 15000;
 const MODEL_LIST_TIMEOUT_MS = 15000;
 const BEST_EFFORT_MODEL_LIST_TIMEOUT_MS = 6000;
+const IOS_OFFLINE_SETTLE_MS = 350;
+const TRANSIENT_RETRY_DELAY_MS = 900;
 const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
 const DEFAULT_OPENAI_MODEL = 'gpt-4o-mini';
 
@@ -256,6 +263,10 @@ const OFFLINE_CUE_BUCKETS = {
   }
 };
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function normalizeProvider(provider) {
   const raw = String(provider || 'gemini').trim().toLowerCase();
   if (raw === 'openai_compat' || raw === 'openai-compat' || raw === 'openai') {
@@ -317,15 +328,56 @@ function isOnline() {
   return typeof navigator === 'undefined' || navigator.onLine !== false;
 }
 
-function isGemini25Model(model) {
-  return /^gemini-2\.5/i.test(String(model || '').trim());
+/**
+ * Only Gemini 2.5 / 3.x Flash models (and flash-latest) accept thinkingBudget: 0.
+ * Gemini 2.5 Pro rejects thinkingBudget: 0 with HTTP 400.
+ */
+function isGeminiFlashThinkingModel(model) {
+  const clean = String(model || '').trim();
+  return /^gemini-(2\.5|3(\.\d+)?)-flash/i.test(clean) || /^gemini-flash-latest$/i.test(clean);
 }
 
 function isThinkingConfigError(status, errText) {
   if (status !== 400) return false;
-  return /thinkingconfig|thinking_config|thinkingbudget|thinking_budget|unknown name.*thinking/i.test(
+  return /thinkingconfig|thinking_config|thinkingbudget|thinking_budget|budget\s*0|thinking|reasoning|unsupported.*config|unknown name.*thinking/i.test(
     String(errText || '')
   );
+}
+
+function isResponseMimeTypeError(status, errText) {
+  if (status !== 400) return false;
+  return /responsemimetype|response_mime_type|json mode|application\/json|mime.?type/i.test(
+    String(errText || '')
+  );
+}
+
+function isMaxTokensError(status, errText) {
+  if (status !== 400) return false;
+  return /max_tokens|1210|exceed.*token|token.*limit|too large/i.test(String(errText || ''));
+}
+
+function isTransientHttpStatus(status) {
+  return status === 502 || status === 503 || status === 504;
+}
+
+function isGeminiAuthError(status, errText) {
+  if (status === 401 || status === 403) return true;
+  const lower = String(errText || '').toLowerCase();
+  return (
+    lower.includes('api_key_invalid') ||
+    lower.includes('api key not valid') ||
+    lower.includes('invalid api key') ||
+    lower.includes('permission_denied')
+  );
+}
+
+function sanitizeDiagnostic(text, apiKey = '') {
+  let clean = String(text || '').replace(/\s+/g, ' ').trim();
+  if (apiKey) {
+    clean = clean.split(apiKey).join('[REDACTED]');
+    clean = clean.split(encodeURIComponent(apiKey)).join('[REDACTED]');
+  }
+  return clean.slice(0, 180);
 }
 
 async function fetchJsonWithTimeout(url, options, timeoutMs) {
@@ -358,6 +410,37 @@ async function fetchJsonWithTimeout(url, options, timeoutMs) {
     throw netError;
   } finally {
     clearTimeout(timerId);
+  }
+}
+
+/**
+ * Resilient fetch wrapper that handles iOS Safari standalone PWA camera-resume
+ * network-wake glitches (`TypeError: Load failed`) and transient 502/503/504 responses.
+ */
+async function fetchWithTransientRetry(url, options, timeoutMs, { retryOnTransient = true } = {}) {
+  // On iOS PWA, navigator.onLine can lag briefly when returning from native Camera overlay
+  if (!isOnline()) {
+    await sleep(IOS_OFFLINE_SETTLE_MS);
+  }
+
+  let attempt = 0;
+  while (true) {
+    try {
+      const result = await fetchJsonWithTimeout(url, options, timeoutMs);
+      if (retryOnTransient && attempt === 0 && isTransientHttpStatus(result.response.status)) {
+        attempt += 1;
+        await sleep(TRANSIENT_RETRY_DELAY_MS);
+        continue;
+      }
+      return result;
+    } catch (err) {
+      if (retryOnTransient && attempt === 0 && err?.code === 'NETWORK') {
+        attempt += 1;
+        await sleep(TRANSIENT_RETRY_DELAY_MS);
+        continue;
+      }
+      throw err;
+    }
   }
 }
 
@@ -436,7 +519,7 @@ function scoreOpenAiModel(id) {
   return score;
 }
 
-function buildGeminiFallbackCandidates(primaryModel, liveModels = []) {
+function buildGeminiFallbackCandidates(primaryModel, liveModels = [], cachedModels = []) {
   const seen = new Set([String(primaryModel || '').trim().toLowerCase()]);
   const queue = [];
   const pushUnique = (id) => {
@@ -453,10 +536,52 @@ function buildGeminiFallbackCandidates(primaryModel, liveModels = []) {
       pushUnique(typeof item === 'string' ? item : item?.id);
     }
   }
+  if (Array.isArray(cachedModels)) {
+    for (const item of cachedModels) {
+      pushUnique(typeof item === 'string' ? item : item?.id);
+    }
+  }
   for (const fallback of GEMINI_STATIC_FALLBACK_MODELS) {
     pushUnique(fallback);
   }
   return queue;
+}
+
+function describeAttemptOutcome(err) {
+  if (!err) return 'error';
+  if (err.status) return String(err.status);
+  if (err.code) return String(err.code).toLowerCase();
+  return 'error';
+}
+
+function describeSwitchReason(primaryErr) {
+  if (!primaryErr) return '原模型调用受限，已自动切换备用模型';
+  if (primaryErr.status === 429) return '原模型免费额度受限（429），已自动切换备用模型';
+  if (isModelNotFoundError(primaryErr.status, primaryErr.rawErrorText)) {
+    return '原模型当前不可用（404），已自动切换可用模型';
+  }
+  if (primaryErr.status >= 500) return `原模型服务繁忙（${primaryErr.status}），已自动切换备用模型`;
+  if (primaryErr.code === 'JSON_PARSE_FAILED' || primaryErr.code === 'GEMINI_EMPTY_RESPONSE') {
+    return '原模型输出格式异常，已自动切换备用模型';
+  }
+  return '原模型额度受限/不可用，已自动切换备用模型';
+}
+
+function buildTechnicalDetail(provider, attemptedModels, err, apiKey = '') {
+  const parts = [`provider=${provider}`];
+  if (Array.isArray(attemptedModels) && attemptedModels.length > 0) {
+    parts.push(`models=${attemptedModels.join(' -> ')}`);
+  }
+  if (err?.status) {
+    parts.push(`HTTP ${err.status}`);
+  } else if (err?.code) {
+    parts.push(`code=${err.code}`);
+  }
+  const rawSnippet = sanitizeDiagnostic(err?.rawErrorText || err?.message || '', apiKey);
+  if (rawSnippet) {
+    parts.push(rawSnippet);
+  }
+  return parts.join(' | ');
 }
 
 /**
@@ -477,15 +602,6 @@ export async function listAvailableModels(aiConfig = {}, timeoutOverrideMs = MOD
     };
   }
 
-  if (!isOnline()) {
-    return {
-      ok: false,
-      models: [],
-      recommendedModel: null,
-      message: '当前设备处于离线状态，无法拉取云端模型列表。'
-    };
-  }
-
   if (provider === 'openai_compat' && !baseUrl) {
     return {
       ok: false,
@@ -500,7 +616,7 @@ export async function listAvailableModels(aiConfig = {}, timeoutOverrideMs = MOD
       const fetchPage = async (pageToken = '') => {
         const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
         const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}&pageSize=100${tokenParam}`;
-        return fetchJsonWithTimeout(url, { method: 'GET' }, timeoutMs);
+        return fetchWithTransientRetry(url, { method: 'GET' }, timeoutMs, { retryOnTransient: true });
       };
 
       const firstPage = await fetchPage();
@@ -601,7 +717,7 @@ export async function listAvailableModels(aiConfig = {}, timeoutOverrideMs = MOD
 
     // OpenAI-compatible GET /models
     const endpoint = normalizeOpenAiModelsEndpoint(baseUrl);
-    const { response, rawText, json } = await fetchJsonWithTimeout(
+    const { response, rawText, json } = await fetchWithTransientRetry(
       endpoint,
       {
         method: 'GET',
@@ -609,7 +725,8 @@ export async function listAvailableModels(aiConfig = {}, timeoutOverrideMs = MOD
           Authorization: `Bearer ${apiKey}`
         }
       },
-      timeoutMs
+      timeoutMs,
+      { retryOnTransient: true }
     );
 
     if (!response.ok) {
@@ -725,15 +842,15 @@ function formatGeminiError(status, errText, isTest = false) {
     return 'Gemini API Key 无访问权限或已被禁用，请在 Google AI Studio 检查密钥状态。';
   }
   if (status === 404) {
-    return '所选 Gemini 模型当前不可用（404），请在「数据设置」中切换为 gemini-2.5-flash 或 gemini-2.0-flash。';
+    return '所选 Gemini 模型当前不可用（404），请点击「更新/换模型重试」自动切换到可用模型。';
   }
   if (status === 429 || lower.includes('quota') || lower.includes('resource_exhausted')) {
     return isTest
-      ? 'Gemini 免费额度频率已达上限（429），密钥本身通常有效，请等待 1 分钟后再试。'
-      : 'Gemini 免费额度调用频率已达上限（429），请等待 1 分钟后再试，或先暂存到离线待分析队列。';
+      ? 'Gemini 免费额度频率已达上限（429），密钥本身通常有效，请等待 1 分钟或切换其他模型再试。'
+      : 'Gemini 当前模型免费额度已达上限（429），已尝试自动切换备用模型仍受限，请稍等片刻后重试。';
   }
   if (status >= 500) {
-    return `Google Gemini 服务暂时繁忙（HTTP ${status}），请稍后重试。`;
+    return `Google Gemini 服务暂时繁忙（HTTP ${status}），请点击「立即重试」或切换备用模型。`;
   }
   if (status === 400) {
     return 'Gemini 接口拒绝了本次请求（400），请检查模型名称或尝试重新拍摄更清晰的照片。';
@@ -759,7 +876,7 @@ function formatOpenAiError(status, errText) {
     return '接口调用频率或额度超限（429），请稍后再试。';
   }
   if (status >= 500) {
-    return `自定义 AI 服务暂时不可用（HTTP ${status}），请稍后重试。`;
+    return `自定义 AI 服务暂时不可用（HTTP ${status}），请点击「立即重试」或稍后再试。`;
   }
   if (status === 400) {
     if (lower.includes('image') || lower.includes('vision') || lower.includes('multimodal')) {
@@ -775,17 +892,17 @@ function formatFriendlyRuntimeError(err, provider, timeoutSec) {
     return err.friendlyMessage;
   }
   if (err && err.code === 'TIMEOUT') {
-    return `AI 请求超时（超过 ${timeoutSec} 秒），网络可能较慢或接口繁忙。`;
+    return `AI 请求超时（超过 ${timeoutSec} 秒），网络可能较慢或接口繁忙，可点击「立即重试」。`;
   }
   if (err && err.code === 'NETWORK') {
     if (!isOnline()) {
-      return '设备已断开网络连接，无法调用云端 AI。';
+      return '当前设备处于离线状态，无法连接云端 AI。恢复网络后可点击「立即重试」，或先暂存队列。';
     }
     return provider === 'gemini'
-      ? '无法连接到 Google Gemini 服务器（中国大陆网络可免费改用「智谱 GLM-4V-Flash」直连）。'
+      ? '无法连接到 Google Gemini 服务器（可能是网络波动，或当前网络环境无法直连 Google；中国大陆网络可免费改用「智谱 GLM-4V-Flash」直连）。'
       : '无法连接到自定义 AI 接口（请检查网络、Base URL 是否正确以及服务商是否允许浏览器跨域 CORS 访问）。';
   }
-  return 'AI 分析服务暂时异常，已自动切换为本地离线估算。';
+  return 'AI 分析服务暂时异常，请点击「立即重试」或切换备用模型。';
 }
 
 /**
@@ -798,7 +915,10 @@ function formatFriendlyRuntimeError(err, provider, timeoutSec) {
  */
 function extractJsonFromText(rawText) {
   if (typeof rawText !== 'string' || !rawText.trim()) {
-    throw new Error('EMPTY_MODEL_TEXT');
+    const emptyErr = new Error('EMPTY_MODEL_TEXT');
+    emptyErr.code = 'JSON_PARSE_FAILED';
+    emptyErr.friendlyMessage = 'AI 未返回有效文本内容，请点击重试。';
+    throw emptyErr;
   }
 
   let cleaned = rawText
@@ -877,7 +997,8 @@ function extractJsonFromText(rawText) {
   }
 
   const parseErr = new Error('JSON_PARSE_FAILED');
-  parseErr.friendlyMessage = 'AI 返回结果格式异常，未能解析食物列表，请重试或手动微调。';
+  parseErr.code = 'JSON_PARSE_FAILED';
+  parseErr.friendlyMessage = 'AI 返回结果格式异常，未能解析食物列表，请点击重试或切换模型。';
   throw parseErr;
 }
 
@@ -981,11 +1102,11 @@ function buildAiResult(parsed, provider, modelUsed) {
   const totalCalories = items.reduce((sum, item) => sum + item.calories, 0);
 
   const defaultSummary = items.length > 0
-    ? `AI 共识别出 ${items.length} 种食物，估算总热量约 ${totalCalories} kcal，保存前可按实际份量微调。`
-    : '照片中未识别到明确食物，您可以重新拍摄或在下方直接点选本地食物库补充记录。';
+    ? `AI 共识别出 ${items.length} 种食物，估算总热量约 ${totalCalories} kcal，保存前可用下方对话或数值框微调。`
+    : '照片中未识别到明确食物，您可以重新拍摄或在下方补充说明/点选本地食物库。';
 
   const defaultTips = items.length > 0
-    ? '拍照估算受角度、容器大小及烹调油量影响，建议根据实际份量适当微调克重与热量。'
+    ? '拍照估算受角度、容器大小及烹调油量影响，如有偏差可直接在下方输入对话更正（如“米饭只吃一半”）。'
     : '建议在光线充足处俯拍整份餐食，让主食、肉类与蔬菜尽量清晰入镜。';
 
   const result = {
@@ -1010,50 +1131,73 @@ function buildAiResult(parsed, provider, modelUsed) {
   return result;
 }
 
-async function callGeminiVisionSingle({ base64, mimeType }, apiKey, model, omitThinkingConfig = false) {
+/**
+ * Executes a single Gemini JSON generation call (supports image+text or text-only).
+ * Handles thinkingBudget 400 retries and responseMimeType/MAX_TOKENS/JSON-parse retries transparently.
+ */
+async function callGeminiJsonSingle(
+  { promptText, photo },
+  apiKey,
+  model,
+  { omitThinkingConfig = false, omitResponseMimeType = false } = {}
+) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
   const generationConfig = {
-    responseMimeType: 'application/json',
     temperature: 0.2,
-    maxOutputTokens: 2048
+    maxOutputTokens: 4096
   };
 
-  if (!omitThinkingConfig && isGemini25Model(model)) {
+  if (!omitResponseMimeType) {
+    generationConfig.responseMimeType = 'application/json';
+  }
+
+  if (!omitThinkingConfig && isGeminiFlashThinkingModel(model)) {
     generationConfig.thinkingConfig = { thinkingBudget: 0 };
   }
 
-  const body = {
-    contents: [
-      {
-        role: 'user',
-        parts: [
-          { text: MEAL_ANALYSIS_PROMPT },
-          {
-            inline_data: {
-              mime_type: mimeType,
-              data: base64
-            }
-          }
-        ]
+  const effectivePrompt = omitResponseMimeType
+    ? `${promptText}\n\n重要：请仅输出一个标准 JSON 对象，不要包含任何 Markdown 代码块或多余文字。`
+    : promptText;
+
+  const parts = [{ text: effectivePrompt }];
+  if (photo && photo.base64) {
+    parts.push({
+      inline_data: {
+        mime_type: photo.mimeType || 'image/jpeg',
+        data: photo.base64
       }
-    ],
+    });
+  }
+
+  const body = {
+    contents: [{ role: 'user', parts }],
     generationConfig
   };
 
-  const { response, rawText, json } = await fetchJsonWithTimeout(
+  const { response, rawText, json } = await fetchWithTransientRetry(
     url,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body)
     },
-    AI_REQUEST_TIMEOUT_MS
+    AI_REQUEST_TIMEOUT_MS,
+    { retryOnTransient: true }
   );
 
   if (!response.ok) {
     const errText = extractApiErrorText(json, rawText);
     if (!omitThinkingConfig && isThinkingConfigError(response.status, errText)) {
-      return callGeminiVisionSingle({ base64, mimeType }, apiKey, model, true);
+      return callGeminiJsonSingle({ promptText, photo }, apiKey, model, {
+        omitThinkingConfig: true,
+        omitResponseMimeType
+      });
+    }
+    if (!omitResponseMimeType && isResponseMimeTypeError(response.status, errText)) {
+      return callGeminiJsonSingle({ promptText, photo }, apiKey, model, {
+        omitThinkingConfig,
+        omitResponseMimeType: true
+      });
     }
     const err = new Error(errText || `HTTP_${response.status}`);
     err.status = response.status;
@@ -1066,84 +1210,170 @@ async function callGeminiVisionSingle({ base64, mimeType }, apiKey, model, omitT
   const blockReason = json?.promptFeedback?.blockReason;
   if (!candidate && blockReason) {
     const err = new Error(`BLOCKED_${blockReason}`);
+    err.code = 'SAFETY_BLOCKED';
     err.friendlyMessage = '图片被模型安全策略拦截，未能完成识别，请尝试更换清晰的食物照片。';
     throw err;
   }
 
-  const parts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
-  const text = parts
+  const finishReason = String(candidate?.finishReason || '').toUpperCase();
+  const resParts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
+  const text = resParts
     .filter((p) => p && typeof p.text === 'string' && !p.thought)
     .map((p) => p.text)
     .join('\n')
     .trim();
 
   if (!text) {
+    if (!omitResponseMimeType) {
+      return callGeminiJsonSingle({ promptText, photo }, apiKey, model, {
+        omitThinkingConfig,
+        omitResponseMimeType: true
+      });
+    }
     const err = new Error('GEMINI_EMPTY_RESPONSE');
-    err.friendlyMessage = 'Gemini 未返回有效识别内容，请稍后重试或手动添加食物。';
+    err.code = 'GEMINI_EMPTY_RESPONSE';
+    err.friendlyMessage = 'Gemini 未返回有效识别内容，请点击重试或切换备用模型。';
     throw err;
   }
 
-  const parsed = extractJsonFromText(text);
-  return buildAiResult(parsed, 'gemini', model);
+  try {
+    return extractJsonFromText(text);
+  } catch (parseErr) {
+    if (!omitResponseMimeType || finishReason === 'MAX_TOKENS') {
+      if (!omitResponseMimeType) {
+        return callGeminiJsonSingle({ promptText, photo }, apiKey, model, {
+          omitThinkingConfig,
+          omitResponseMimeType: true
+        });
+      }
+    }
+    throw parseErr;
+  }
 }
 
 /**
- * Gemini Vision call with automatic 404 live-model discovery & fallback self-healing.
+ * Runs Gemini JSON generation with broad cross-model self-healing (up to 4 fallback models)
+ * across 404, 429, 5xx, 400 model/feature errors, empty outputs, and JSON parse failures.
+ * Only stops early on genuine auth errors (401/403/API_KEY_INVALID) or confirmed offline state.
  */
-async function callGeminiVision(photo, apiKey, primaryModel) {
+async function callGeminiWithSelfHealing({ promptText, photo }, aiConfig) {
+  const apiKey = String(aiConfig?.apiKey || '').trim();
+  const primaryModel = String(aiConfig?.model || DEFAULT_GEMINI_MODEL).trim() || DEFAULT_GEMINI_MODEL;
+  const cachedModels = Array.isArray(aiConfig?.availableModels) ? aiConfig.availableModels : [];
+  const attemptedModels = [];
+
   try {
-    return await callGeminiVisionSingle(photo, apiKey, primaryModel);
+    const parsed = await callGeminiJsonSingle({ promptText, photo }, apiKey, primaryModel);
+    attemptedModels.push(`${primaryModel} (ok)`);
+    return {
+      parsed,
+      resolvedModel: primaryModel,
+      attemptedModels
+    };
   } catch (primaryErr) {
-    if (!isModelNotFoundError(primaryErr?.status, primaryErr?.rawErrorText)) {
+    attemptedModels.push(`${primaryModel} (${describeAttemptOutcome(primaryErr)})`);
+
+    if (
+      isGeminiAuthError(primaryErr?.status, primaryErr?.rawErrorText) ||
+      (primaryErr?.code === 'NETWORK' && !isOnline()) ||
+      primaryErr?.code === 'SAFETY_BLOCKED'
+    ) {
+      primaryErr.attemptedModels = attemptedModels;
       throw primaryErr;
     }
 
-    const discovery = await listAvailableModels({ provider: 'gemini', apiKey });
-    const availableModels = discovery.ok && discovery.models.length > 0 ? discovery.models : undefined;
-    const candidates = buildGeminiFallbackCandidates(primaryModel, discovery.models).slice(0, 3);
+    let liveModels = [];
+    let availableModels;
+    try {
+      const discovery = await listAvailableModels({ provider: 'gemini', apiKey }, MODEL_LIST_TIMEOUT_MS);
+      if (discovery.ok && discovery.models.length > 0) {
+        liveModels = discovery.models;
+        availableModels = discovery.models;
+      }
+    } catch {
+      // Fall back cleanly to cached + static models if discovery fails
+    }
 
+    const candidates = buildGeminiFallbackCandidates(primaryModel, liveModels, cachedModels).slice(0, 4);
     let lastErr = primaryErr;
+
     for (const candidateModel of candidates) {
       try {
-        const result = await callGeminiVisionSingle(photo, apiKey, candidateModel);
+        const parsed = await callGeminiJsonSingle({ promptText, photo }, apiKey, candidateModel);
+        attemptedModels.push(`${candidateModel} (ok)`);
         return {
-          ...result,
+          parsed,
           resolvedModel: candidateModel,
           modelSwitchedFrom: primaryModel,
+          switchReason: describeSwitchReason(primaryErr),
+          attemptedModels,
           ...(availableModels ? { availableModels } : {})
         };
       } catch (candidateErr) {
+        attemptedModels.push(`${candidateModel} (${describeAttemptOutcome(candidateErr)})`);
         lastErr = candidateErr;
-        if (!isModelNotFoundError(candidateErr?.status, candidateErr?.rawErrorText)) {
-          throw candidateErr;
+        if (
+          isGeminiAuthError(candidateErr?.status, candidateErr?.rawErrorText) ||
+          (candidateErr?.code === 'NETWORK' && !isOnline())
+        ) {
+          break;
         }
       }
     }
 
+    lastErr.attemptedModels = attemptedModels;
+    if (availableModels) {
+      lastErr.availableModels = availableModels;
+    }
     throw lastErr;
   }
 }
 
-async function callOpenAiCompatVision({ dataUrl }, apiKey, baseUrl, model) {
+async function callGeminiVision(photo, aiConfig) {
+  const { parsed, resolvedModel, modelSwitchedFrom, switchReason, attemptedModels, availableModels } =
+    await callGeminiWithSelfHealing({ promptText: MEAL_ANALYSIS_PROMPT, photo }, aiConfig);
+
+  const result = buildAiResult(parsed, 'gemini', resolvedModel);
+  result.attemptedModels = attemptedModels;
+  if (modelSwitchedFrom) {
+    result.modelSwitchedFrom = modelSwitchedFrom;
+    result.switchReason = switchReason;
+  }
+  if (availableModels) {
+    result.availableModels = availableModels;
+  }
+  return result;
+}
+
+/**
+ * Executes an OpenAI-compatible JSON request (multimodal or text-only) with:
+ * - max_tokens: 1536 (auto-retrying with 1024 if endpoint enforces <=1024 like glm-4v-flash)
+ * - Automatic iOS network-wake & 502/503/504 transient retry
+ * - Automatic single retry on JSON_PARSE_FAILED or empty content
+ */
+async function callOpenAiJsonSingle(
+  { promptText, photo },
+  apiKey,
+  baseUrl,
+  model,
+  { maxTokens = 1536, allowJsonRetry = true } = {}
+) {
   const endpoint = normalizeOpenAiEndpoint(baseUrl);
-  // Single user message + max_tokens 1024 ensures full compatibility across Zhipu glm-4v-flash,
-  // SiliconFlow Qwen2.5-VL, OpenRouter, and OpenAI endpoints.
+  const content = photo && photo.dataUrl
+    ? [
+        { type: 'text', text: promptText },
+        { type: 'image_url', image_url: { url: photo.dataUrl } }
+      ]
+    : [{ type: 'text', text: promptText }];
+
   const body = {
     model,
     temperature: 0.2,
-    max_tokens: 1024,
-    messages: [
-      {
-        role: 'user',
-        content: [
-          { type: 'text', text: MEAL_ANALYSIS_PROMPT },
-          { type: 'image_url', image_url: { url: dataUrl } }
-        ]
-      }
-    ]
+    max_tokens: maxTokens,
+    messages: [{ role: 'user', content }]
   };
 
-  const { response, rawText, json } = await fetchJsonWithTimeout(
+  const { response, rawText, json } = await fetchWithTransientRetry(
     endpoint,
     {
       method: 'POST',
@@ -1153,13 +1383,21 @@ async function callOpenAiCompatVision({ dataUrl }, apiKey, baseUrl, model) {
       },
       body: JSON.stringify(body)
     },
-    AI_REQUEST_TIMEOUT_MS
+    AI_REQUEST_TIMEOUT_MS,
+    { retryOnTransient: true }
   );
 
   if (!response.ok) {
     const errText = extractApiErrorText(json, rawText);
+    if (maxTokens > 1024 && isMaxTokensError(response.status, errText)) {
+      return callOpenAiJsonSingle({ promptText, photo }, apiKey, baseUrl, model, {
+        maxTokens: 1024,
+        allowJsonRetry
+      });
+    }
     const err = new Error(errText || `HTTP_${response.status}`);
     err.status = response.status;
+    err.rawErrorText = errText;
     err.friendlyMessage = formatOpenAiError(response.status, errText);
     throw err;
   }
@@ -1175,13 +1413,61 @@ async function callOpenAiCompatVision({ dataUrl }, apiKey, baseUrl, model) {
   }
 
   if (!text.trim()) {
+    if (allowJsonRetry) {
+      return callOpenAiJsonSingle(
+        {
+          promptText: `${promptText}\n\n请务必返回严格合法的 JSON 对象，不要留空。`,
+          photo
+        },
+        apiKey,
+        baseUrl,
+        model,
+        { maxTokens, allowJsonRetry: false }
+      );
+    }
     const err = new Error('OPENAI_EMPTY_RESPONSE');
+    err.code = 'OPENAI_EMPTY_RESPONSE';
     err.friendlyMessage = '自定义 AI 接口未返回有效文本内容，请确认所选模型支持视觉识图。';
     throw err;
   }
 
-  const parsed = extractJsonFromText(text);
-  return buildAiResult(parsed, 'openai_compat', model);
+  try {
+    return extractJsonFromText(text);
+  } catch (parseErr) {
+    if (allowJsonRetry) {
+      return callOpenAiJsonSingle(
+        {
+          promptText: `${promptText}\n\n重要：上次回复未能解析，请严格仅输出一个纯 JSON 对象。`,
+          photo
+        },
+        apiKey,
+        baseUrl,
+        model,
+        { maxTokens, allowJsonRetry: false }
+      );
+    }
+    throw parseErr;
+  }
+}
+
+async function callOpenAiCompatVision(photo, apiKey, baseUrl, model) {
+  const attemptedModels = [];
+  try {
+    const parsed = await callOpenAiJsonSingle(
+      { promptText: MEAL_ANALYSIS_PROMPT, photo },
+      apiKey,
+      baseUrl,
+      model
+    );
+    attemptedModels.push(`${model} (ok)`);
+    const result = buildAiResult(parsed, 'openai_compat', model);
+    result.attemptedModels = attemptedModels;
+    return result;
+  } catch (err) {
+    attemptedModels.push(`${model} (${describeAttemptOutcome(err)})`);
+    err.attemptedModels = attemptedModels;
+    throw err;
+  }
 }
 
 /**
@@ -1292,7 +1578,6 @@ async function analyzeCanvasPixels(dataUrl) {
       if (v < 0.23) {
         darkRichWeight += weight;
       } else if (s < 0.17 && v >= 0.72) {
-        // Only count inner food region strongly for light neutrals to reduce white-plate bias
         lightNeutralWeight += dist2 <= 0.9 ? weight : weight * 0.25;
       } else if (h >= 68 && h <= 168 && s >= 0.2 && v >= 0.18) {
         greenWeight += weight;
@@ -1333,7 +1618,6 @@ function findFoodsByBucket(bucketKey, excludeSet, limit) {
     return matched.length >= limit;
   };
 
-  // Pass 1: prioritized keyword matching (exact name/alias -> name substring -> alias substring)
   for (const kw of spec.keywords) {
     const kwLower = kw.toLowerCase();
     let hit = FOOD_DB.find((food) => {
@@ -1357,7 +1641,6 @@ function findFoodsByBucket(bucketKey, excludeSet, limit) {
     if (hit && addIfNew(hit)) return matched;
   }
 
-  // Pass 2: category match fallback
   if (matched.length < limit && Array.isArray(spec.categories)) {
     for (const food of FOOD_DB) {
       if (!food || !food.id || excludeSet.has(food.id)) continue;
@@ -1435,41 +1718,27 @@ function matchOfflinePresetId(stats) {
     return 'home_stirfry';
   }
 
-  // Dark/low-variety scene -> coffee, milk tea, dark snack
   if (stats.darkRichRatio >= 0.32 && stats.greenRatio < 0.08 && stats.colorDiversity <= 3) {
     return 'drink_snack';
   }
-
-  // Strongly green-dominant -> light salad bowl
   if (stats.greenRatio >= 0.24 && stats.warmBrownRatio < 0.22) {
     return 'salad_light';
   }
-
-  // Distinct green + warm protein/grain tones -> fitness meal bowl
   if (stats.greenRatio >= 0.11 && stats.warmBrownRatio >= 0.14) {
     return 'fitness_bowl';
   }
-
-  // Rich red/orange sauce + warm meat/rice -> rice box / stir-fry over rice
   if (stats.redOrangeRatio >= 0.11 && stats.warmBrownRatio >= 0.14) {
     return 'rice_box';
   }
-
-  // Golden-brown fried/baked dominant with minimal greens/white rice -> fast food
   if (stats.warmBrownRatio >= 0.34 && stats.greenRatio < 0.06 && stats.lightNeutralRatio < 0.14) {
     return 'fast_food';
   }
-
-  // Bright neutral noodles/broth + warm topping -> noodles
   if (stats.lightNeutralRatio >= 0.26 && stats.warmBrownRatio >= 0.12 && stats.greenRatio < 0.08) {
     return 'noodles';
   }
-
-  // Bright/creamy lower-diversity tones -> breakfast combo
   if (stats.lightNeutralRatio >= 0.2 && stats.avgBrightness >= 0.56 && stats.colorDiversity <= 3) {
     return 'breakfast_combo';
   }
-
   if (stats.darkRichRatio >= 0.24 && stats.colorDiversity <= 2) {
     return 'drink_snack';
   }
@@ -1628,10 +1897,28 @@ export async function analyzePhotoOffline(dataUrl) {
   };
 }
 
+function buildAiErrorResult(provider, errorMessage, { technicalDetail = '', attemptedModels = [], availableModels } = {}) {
+  return {
+    mode: 'ai_error',
+    provider,
+    items: [],
+    totalCalories: 0,
+    summary: '',
+    tips: '',
+    errorMessage,
+    technicalDetail,
+    retryable: true,
+    attemptedModels,
+    ...(availableModels ? { availableModels } : {}),
+    errorFallbackReason: errorMessage
+  };
+}
+
 /**
  * Main entry point for meal photo analysis.
- * Automatically uses Online Free-Tier AI Vision when configured & online,
- * and falls back gracefully to Offline Photo Analysis with clear Chinese reason on failure.
+ * - Without API key: cleanly returns Mode B offline estimate (`mode: 'offline'`).
+ * - With API key: runs hardened AI Vision with network-wake retry & multi-model self-healing.
+ *   Never silently dumps API-key users into offline mode on failure; returns `mode: 'ai_error'` instead.
  */
 export async function analyzeMealPhoto(photoInput = {}, aiConfig = {}) {
   const photo = normalizePhotoInput(photoInput);
@@ -1639,51 +1926,564 @@ export async function analyzeMealPhoto(photoInput = {}, aiConfig = {}) {
   const apiKey = String(aiConfig?.apiKey || '').trim();
   const baseUrl = String(aiConfig?.baseUrl || '').trim();
 
-  // Mode B: No API key configured -> clean offline analysis without error banner
+  // Mode B: No API key configured -> intentional offline estimator
   if (!apiKey) {
     return analyzePhotoOffline(photo.dataUrl);
   }
 
-  // Offline device -> immediate graceful fallback with helpful reason
-  if (!isOnline()) {
-    const offline = await analyzePhotoOffline(photo.dataUrl);
-    return {
-      ...offline,
-      errorFallbackReason:
-        '当前设备处于离线模式，无法连接云端 AI。已自动切换为离线初估模板，您也可以将照片暂存到「离线待分析队列」，恢复联网后再 AI 识别。'
-    };
-  }
-
   if (!photo.base64) {
-    const offline = await analyzePhotoOffline(photo.dataUrl);
-    return {
-      ...offline,
-      errorFallbackReason: '未能读取到有效图片数据，请重新拍照或选择清晰的餐食照片。'
-    };
+    return buildAiErrorResult(
+      provider,
+      '未能读取到有效图片数据，请重新拍照或选择清晰的餐食照片。',
+      { technicalDetail: `provider=${provider} | empty_image_base64` }
+    );
   }
 
   if (provider === 'openai_compat' && !baseUrl) {
-    const offline = await analyzePhotoOffline(photo.dataUrl);
-    return {
-      ...offline,
-      errorFallbackReason:
-        '尚未填写 OpenAI 兼容接口地址（Base URL），请在「数据设置」中一键选择预设（如智谱免费直连）或补全接口地址。'
-    };
+    return buildAiErrorResult(
+      provider,
+      '尚未填写 OpenAI 兼容接口地址（Base URL），请在「数据设置」中一键选择预设（如智谱免费直连）或补全接口地址。',
+      { technicalDetail: `provider=${provider} | missing_base_url` }
+    );
   }
 
   try {
     if (provider === 'gemini') {
-      const primaryModel = String(aiConfig?.model || DEFAULT_GEMINI_MODEL).trim() || DEFAULT_GEMINI_MODEL;
-      return await callGeminiVision(photo, apiKey, primaryModel);
+      return await callGeminiVision(photo, aiConfig);
     }
 
     const openAiModel = String(aiConfig?.model || DEFAULT_OPENAI_MODEL).trim() || DEFAULT_OPENAI_MODEL;
     return await callOpenAiCompatVision(photo, apiKey, baseUrl, openAiModel);
   } catch (err) {
-    const offline = await analyzePhotoOffline(photo.dataUrl);
+    const attemptedModels = Array.isArray(err?.attemptedModels) ? err.attemptedModels : [];
+    const availableModels = Array.isArray(err?.availableModels) && err.availableModels.length > 0
+      ? err.availableModels
+      : undefined;
+    const errorMessage = err?.code === 'NETWORK' && !isOnline()
+      ? '当前设备似乎处于离线状态（或刚从相机切回网络未就绪）。请确认网络连接后点击「立即重试」，也可先暂存队列或改用离线餐型估算。'
+      : formatFriendlyRuntimeError(err, provider, AI_REQUEST_TIMEOUT_MS / 1000);
+    const technicalDetail = buildTechnicalDetail(provider, attemptedModels, err, apiKey);
+
+    return buildAiErrorResult(provider, errorMessage, {
+      technicalDetail,
+      attemptedModels,
+      availableModels
+    });
+  }
+}
+
+/* ============================================================================
+ * PART 2: Conversational Calorie Refinement (Local Rules + Multi-Turn AI Chat)
+ * ============================================================================ */
+
+const LOCAL_DRINK_RE = /(饮料|饮品|咖啡|美式|拿铁|奶茶|可乐|果汁|豆浆|牛奶|茶|雪碧|苏打|汽水)/i;
+const LOCAL_SOUP_RE = /(汤底|汤|底料|面汤|汤面)/i;
+const LOCAL_OIL_ITEM_RE = /(烹调油|酱汁|食用油|沙拉酱|蘸料)/i;
+
+const LOCAL_CATEGORY_GROUPS = [
+  { trigger: /(米饭|白饭|糙米饭|主食|米)/i, match: /(米饭|糙米|主食|米)/i },
+  { trigger: /(面条|米粉|粉面|拉面|拌面|面)/i, match: /(面条|米粉|面|粉)/i },
+  { trigger: /(鸡胸|鸡肉|鸡腿|鸡)/i, match: /(鸡胸|鸡肉|鸡腿|鸡)/i },
+  { trigger: /(牛肉|牛排|牛)/i, match: /(牛)/i },
+  { trigger: /(猪肉|瘦肉|肉|荤菜)/i, match: /(肉|猪|牛|鸡|鸭|排骨|荤)/i },
+  { trigger: /(鸡蛋|卤蛋|水煮蛋|煎蛋|蛋)/i, match: /(蛋)/i },
+  { trigger: /(虾仁|虾|鱼|三文鱼|海鲜)/i, match: /(虾|鱼|三文鱼|贝|海鲜)/i },
+  { trigger: /(蔬菜|青菜|西兰花|沙拉|生菜|时蔬|配菜|绿叶菜)/i, match: /(菜|西兰花|沙拉|黄瓜|番茄|时蔬|瓜)/i },
+  { trigger: LOCAL_DRINK_RE, match: LOCAL_DRINK_RE },
+  { trigger: /(面包|包子|馒头|饺子|汉堡|披萨|薯条)/i, match: /(面包|包子|馒头|饺子|汉堡|披萨|薯条)/i },
+  { trigger: /(沙拉酱|酱料|酱汁|坚果|调料)/i, match: /(酱|坚果|油)/i },
+];
+
+function cloneCleanItems(currentItems) {
+  if (!Array.isArray(currentItems)) return [];
+  return currentItems
+    .filter((it) => it && typeof it === 'object' && String(it.name || '').trim())
+    .map((it) => ({
+      name: String(it.name).trim(),
+      grams: Math.max(1, Math.round(Number(it.grams) || 100)),
+      calories: Math.max(0, Math.round(Number(it.calories) || 0)),
+      protein: round1(it.protein),
+      carbs: round1(it.carbs),
+      fat: round1(it.fat),
+      confidence: normalizeConfidence(it.confidence || 'low')
+    }));
+}
+
+function findScopedItemIndices(items, msg) {
+  if (!items.length || !msg) return [];
+
+  // 1. Direct name or meaningful sub-token match
+  const direct = [];
+  items.forEach((item, idx) => {
+    const cleanName = item.name.replace(/（[^）]*）|\([^)]*\)/g, '');
+    const tokens = cleanName
+      .split(/[/、\s·+]+/)
+      .map((t) => t.trim())
+      .filter((t) => t.length >= 2);
+    if (
+      (cleanName.length >= 2 && msg.includes(cleanName)) ||
+      tokens.some((tok) => msg.includes(tok))
+    ) {
+      direct.push(idx);
+    }
+  });
+  if (direct.length > 0) return direct;
+
+  // 2. Semantic food-group alias match
+  const byCategory = new Set();
+  for (const group of LOCAL_CATEGORY_GROUPS) {
+    if (group.trigger.test(msg)) {
+      items.forEach((item, idx) => {
+        if (group.match.test(item.name)) {
+          byCategory.add(idx);
+        }
+      });
+    }
+  }
+  return Array.from(byCategory);
+}
+
+function scaleItemFields(item, ratio) {
+  const safeRatio = Math.max(0.05, Math.min(5, ratio));
+  return {
+    ...item,
+    grams: Math.max(1, Math.round(item.grams * safeRatio)),
+    calories: Math.max(0, Math.round(item.calories * safeRatio)),
+    protein: round1(item.protein * safeRatio),
+    carbs: round1(item.carbs * safeRatio),
+    fat: round1(item.fat * safeRatio)
+  };
+}
+
+/**
+ * Deterministic local refinement helper for common Chinese correction phrases
+ * when offline or without an AI API key. Honestly labeled as local rule adjustment.
+ */
+export function refineItemsLocally(currentItems = [], userMessage = '') {
+  const baseItems = cloneCleanItems(currentItems);
+  const prevTotal = baseItems.reduce((sum, it) => sum + it.calories, 0);
+  const msg = String(userMessage || '').trim();
+
+  if (!msg) {
     return {
-      ...offline,
-      errorFallbackReason: `${formatFriendlyRuntimeError(err, provider, AI_REQUEST_TIMEOUT_MS / 1000)} 已自动切换为离线初估，您也可暂存到离线待分析队列稍后重试。`
+      ok: false,
+      mode: 'local',
+      reply: '请输入想要更正的内容，例如“只吃了一半”或“少油水煮做法”。',
+      items: baseItems,
+      totalCalories: prevTotal,
+      summary: '',
+      tips: ''
+    };
+  }
+
+  let items = baseItems.map((it) => ({ ...it }));
+  const changes = [];
+
+  // 1. Remove item rule ("去掉XX" / "没吃XX" / "不要XX" / "不吃XX" / "删掉XX" / "没有XX")
+  const removeMatch = /(?:去掉|没吃|不要|不吃|删掉|删除|没有|去除)\s*([^\s，,。；;!！]{1,16})/.exec(msg);
+  if (removeMatch && !/没喝汤|不喝汤|没放油|不放油/.test(msg)) {
+    const targetPhrase = removeMatch[1];
+    const removeIndices = findScopedItemIndices(items, targetPhrase);
+    if (removeIndices.length > 0 && removeIndices.length < items.length) {
+      const removedNames = removeIndices.map((i) => items[i].name);
+      const removeSet = new Set(removeIndices);
+      items = items.filter((_, idx) => !removeSet.has(idx));
+      changes.push(`已移除「${removedNames.join('、')}」`);
+    } else if (removeIndices.length === items.length && items.length === 1) {
+      const removedName = items[0].name;
+      items = [];
+      changes.push(`已移除「${removedName}」`);
+    }
+  }
+
+  const scopedIndices = findScopedItemIndices(items, msg);
+  const targetIndices = scopedIndices.length > 0 ? scopedIndices : items.map((_, i) => i);
+  const targetLabel = scopedIndices.length > 0
+    ? scopedIndices.map((i) => items[i].name).join('、')
+    : '整餐';
+
+  // 2. Sugar-free / Zero-cal drink rule ("无糖" / "零卡" / "0卡" / "美式")
+  if (/(无糖|零卡|0卡|0糖|无糖美式|冰美式|纯美式|黑咖啡|美式)/.test(msg)) {
+    const drinkIndices = items
+      .map((it, idx) => (LOCAL_DRINK_RE.test(it.name) ? idx : -1))
+      .filter((idx) => idx >= 0);
+    const chosenDrinkIndices = drinkIndices.length > 0
+      ? drinkIndices
+      : (items.length === 1 ? [0] : []);
+
+    if (chosenDrinkIndices.length > 0) {
+      const isAmericano = /美式|黑咖啡/.test(msg);
+      const isZero = /零卡|0卡/.test(msg);
+      chosenDrinkIndices.forEach((idx) => {
+        const prev = items[idx];
+        const nextName = isAmericano
+          ? (prev.name.includes('美式') ? prev.name : '无糖美式咖啡')
+          : (prev.name.includes('无糖') ? prev.name : `${prev.name}（无糖）`);
+        items[idx] = {
+          ...prev,
+          name: nextName,
+          calories: isZero ? 0 : 5,
+          protein: isZero ? 0 : round1(Math.min(prev.protein, 0.3)),
+          carbs: isZero ? 0 : 0.5,
+          fat: 0
+        };
+      });
+      changes.push(
+        `已将饮品调整为${isZero ? '零卡（0 kcal）' : isAmericano ? '无糖美式（约 5 kcal）' : '无糖低卡（约 5 kcal）'}`
+      );
+    }
+  }
+
+  // 3. Explicit gram override for a single matched item (e.g., "米饭只有100克" / "改成120g")
+  const gramMatch = /(?:只有|改为|改成|约|大约|实际|总共|一共)?\s*(\d{2,4})\s*(?:g|克)/i.exec(msg);
+  let portionAdjusted = false;
+  if (gramMatch && (scopedIndices.length === 1 || items.length === 1)) {
+    const targetIdx = scopedIndices.length === 1 ? scopedIndices[0] : 0;
+    const desiredGrams = Math.min(3000, Math.max(5, Number(gramMatch[1])));
+    const orig = items[targetIdx];
+    if (orig && orig.grams > 0) {
+      const ratio = desiredGrams / orig.grams;
+      items[targetIdx] = { ...scaleItemFields(orig, ratio), grams: desiredGrams };
+      changes.push(`已将「${orig.name}」份量调整为 ${desiredGrams}g`);
+      portionAdjusted = true;
+    }
+  }
+
+  // 4. Fraction / portion multiplier rule
+  if (!portionAdjusted) {
+    let ratio = null;
+    let ratioDesc = '';
+
+    if (/(三分之一|1\/3)/.test(msg)) {
+      ratio = 0.33;
+      ratioDesc = '1/3 份量';
+    } else if (/(三分之二|2\/3)/.test(msg)) {
+      ratio = 0.67;
+      ratioDesc = '2/3 份量';
+    } else if (/(四分之一|1\/4)/.test(msg)) {
+      ratio = 0.25;
+      ratioDesc = '1/4 份量';
+    } else if (/(四分之三|3\/4)/.test(msg)) {
+      ratio = 0.75;
+      ratioDesc = '3/4 份量';
+    } else if (/(一半|半份|半碗|半盘|50%|只吃了半)/.test(msg)) {
+      ratio = 0.5;
+      ratioDesc = '一半（50%）';
+    } else if (/(两倍|2倍|双份|2份|两份)/.test(msg)) {
+      ratio = 2.0;
+      ratioDesc = '双份（2×）';
+    } else if (/(1\.5倍|一点五倍|一份半|1\.5份)/.test(msg)) {
+      ratio = 1.5;
+      ratioDesc = '1.5 倍';
+    } else if (/(三分之四|1\.3倍|多一点|偏大|大份|加量)/.test(msg)) {
+      ratio = 1.3;
+      ratioDesc = '偏大（1.3×）';
+    } else if (/(偏小|小份|少一点|份量小|碗很小|很小)/.test(msg)) {
+      ratio = 0.75;
+      ratioDesc = '偏小（0.75×）';
+    } else {
+      const pctMatch = /(\d{2,3})\s*%/.exec(msg);
+      const multMatch = /(\d(?:\.\d+)?)\s*倍/.exec(msg);
+      if (pctMatch) {
+        const pct = Math.min(250, Math.max(10, Number(pctMatch[1])));
+        ratio = pct / 100;
+        ratioDesc = `${pct}%`;
+      } else if (multMatch) {
+        const m = Math.min(3, Math.max(0.2, Number(multMatch[1])));
+        ratio = m;
+        ratioDesc = `${m} 倍`;
+      }
+    }
+
+    if (ratio !== null && targetIndices.length > 0) {
+      targetIndices.forEach((idx) => {
+        items[idx] = scaleItemFields(items[idx], ratio);
+      });
+      changes.push(`已将${targetLabel}按${ratioDesc}重算`);
+    }
+  }
+
+  // 5. Oil / cooking method tweaks
+  if (/(无油|水煮|清蒸|白灼|少油|清淡|没放油|不放油)/.test(msg)) {
+    const oilTargets = targetIndices.length > 0 ? targetIndices : items.map((_, i) => i);
+    let anyFatReduced = false;
+    oilTargets.forEach((idx) => {
+      const it = items[idx];
+      if (!it || it.fat <= 0) return;
+      const newFat = round1(it.fat * 0.65);
+      const fatDiff = Math.max(0, it.fat - newFat);
+      if (fatDiff > 0) {
+        items[idx] = {
+          ...it,
+          fat: newFat,
+          calories: Math.max(0, Math.round(it.calories - fatDiff * 9))
+        };
+        anyFatReduced = true;
+      }
+    });
+    if (anyFatReduced) {
+      changes.push(`已按少油/水煮做法将${targetLabel}脂肪下调 35% 并扣减对应热量`);
+    }
+  } else if (/(重油|外卖很油|很油|多油|加酱|油很大|油多|重酱)/.test(msg)) {
+    const existingOilIdx = items.findIndex((it) => LOCAL_OIL_ITEM_RE.test(it.name));
+    if (existingOilIdx >= 0) {
+      const cur = items[existingOilIdx];
+      items[existingOilIdx] = {
+        ...cur,
+        grams: cur.grams + 10,
+        calories: cur.calories + 90,
+        fat: round1(cur.fat + 10)
+      };
+    } else {
+      items.push({
+        name: '烹调油/酱汁（额外估算）',
+        grams: 10,
+        calories: 90,
+        protein: 0,
+        carbs: 0,
+        fat: 10,
+        confidence: 'low'
+      });
+    }
+    changes.push('已按重油/外食加酱补充约 +90 kcal（+10g 脂肪）');
+  }
+
+  // 6. No soup tweak ("没喝汤" / "不喝汤")
+  if (/(没喝汤|不喝汤|把汤倒了|没吃汤)/.test(msg)) {
+    const soupIndices = items
+      .map((it, idx) => (LOCAL_SOUP_RE.test(it.name) ? idx : -1))
+      .filter((idx) => idx >= 0);
+    if (soupIndices.length > 0) {
+      soupIndices.forEach((idx) => {
+        items[idx] = scaleItemFields(items[idx], 0.35);
+      });
+      changes.push('已按未喝汤扣减汤底热量');
+    } else if (items.length > 0) {
+      items = items.map((it) => scaleItemFields(it, 0.85));
+      changes.push('已按未喝汤下调整体估算约 15%');
+    }
+  }
+
+  const totalCalories = items.reduce((sum, it) => sum + it.calories, 0);
+
+  if (changes.length === 0) {
+    return {
+      ok: false,
+      mode: 'local',
+      reply: '离线规则暂无法理解这条复杂描述，可直接在下方修改数值，或配置免费 AI Key 开启完整对话纠偏。',
+      items: baseItems,
+      totalCalories: prevTotal,
+      summary: '',
+      tips: ''
+    };
+  }
+
+  const delta = totalCalories - prevTotal;
+  const deltaText = delta === 0 ? '热量基本不变' : `${delta > 0 ? '+' : ''}${delta} kcal`;
+  return {
+    ok: true,
+    mode: 'local',
+    reply: `离线规则调整（非云端 AI 精算）：${changes.join('；')}。总热量由 ${prevTotal} kcal 更新为 ${totalCalories} kcal（${deltaText}）。`,
+    items,
+    totalCalories,
+    summary: `已按离线规则更新本餐估算，当前总热量约 ${totalCalories} kcal。`,
+    tips: '离线指令仅做比例/油盐规则微调；如需结合照片做复杂菜品语义纠偏，可配置免费 AI Key。'
+  };
+}
+
+function buildChatRefinementPrompt(currentItems, chatHistory, userMessage) {
+  const prevTotal = currentItems.reduce((sum, it) => sum + it.calories, 0);
+  const recentHistory = Array.isArray(chatHistory) ? chatHistory.slice(-8) : [];
+  const historyBlock = recentHistory.length > 0
+    ? recentHistory
+        .map((turn) => {
+          const speaker = turn?.role === 'assistant' ? '营养师' : '用户';
+          const text = String(turn?.text || turn?.content || '').trim();
+          return text ? `${speaker}：${text}` : '';
+        })
+        .filter(Boolean)
+        .join('\n')
+    : '（无更早对话）';
+
+  const itemsJson = JSON.stringify(
+    currentItems.map(({ name, grams, calories, protein, carbs, fat }) => ({
+      name,
+      grams,
+      calories,
+      protein,
+      carbs,
+      fat
+    }))
+  );
+
+  return `你是一位专业的中国注册营养师，正在帮助用户通过多轮对话更正餐食照片的卡路里与营养成分预估。
+
+【当前餐食预估明细（总热量 ${prevTotal} kcal）】
+${itemsJson}
+
+【近期对话记录】
+${historyBlock}
+
+【用户最新更正说明】
+${userMessage}
+
+请结合附带的餐食原图（如有）以及用户的更正说明，重新核算整份餐食，并严格仅输出一个合法的 JSON 对象（不要输出 Markdown 代码块或任何额外解释文字）：
+{
+  "reply": "1-2句简明简体中文回复，清晰交代具体修改了哪些项目以及总热量增减了多少 kcal",
+  "items": [
+    {
+      "name": "食物名称（简体中文）",
+      "grams": 100,
+      "calories": 116,
+      "protein": 2.6,
+      "carbs": 25.9,
+      "fat": 0.3,
+      "confidence": "high"
+    }
+  ],
+  "summary": "更新后的1-2句简体中文整餐热量与营养结构总结",
+  "tips": "更新后的1-2句实用简体中文饮食建议"
+}
+
+更正规则：
+1. 必须严格尊重用户给出的事实（如“只吃了一半”“那是无糖美式不是拿铁”“鸡胸肉是水煮没放油”“碗底还藏了一个卤蛋”“碗很小只有100克”“外卖很油”“去掉某道菜”等）。
+2. 用户未提及且不受影响的原有食物条目应保持原有克重与热量，不要无故删改。
+3. grams 为正整数，calories 为非负整数，protein/carbs/fat 保留 1 位小数，并与热量大致自洽（蛋白*4 + 碳水*4 + 脂肪*9 ≈ 热量）。
+4. confidence 只能是 "high"、"medium" 或 "low" 之一。`;
+}
+
+/**
+ * Multi-turn conversational calorie refinement.
+ * Uses online AI (with original meal photo + full retry & Gemini multi-model self-healing)
+ * when configured & online, or honest local rule adjustments (`refineItemsLocally`) when offline/no-key.
+ */
+export async function refineMealAnalysisWithChat(
+  { photo, currentItems = [], chatHistory = [], userMessage = '' } = {},
+  aiConfig = {}
+) {
+  const cleanItems = cloneCleanItems(currentItems);
+  const prevTotal = cleanItems.reduce((sum, it) => sum + it.calories, 0);
+  const trimmedMsg = String(userMessage || '').trim();
+
+  if (!trimmedMsg) {
+    return {
+      ok: false,
+      mode: 'error',
+      reply: '请输入想要更正的说明，例如“米饭只吃了一半”或“那是无糖美式”。',
+      items: cleanItems,
+      totalCalories: prevTotal,
+      summary: '',
+      tips: '',
+      error: '更正说明不能为空。'
+    };
+  }
+
+  const provider = normalizeProvider(aiConfig?.provider);
+  const apiKey = String(aiConfig?.apiKey || '').trim();
+  const baseUrl = String(aiConfig?.baseUrl || '').trim();
+
+  // No API key configured -> local deterministic correction rules
+  if (!apiKey) {
+    return refineItemsLocally(cleanItems, trimmedMsg);
+  }
+
+  if (provider === 'openai_compat' && !baseUrl) {
+    const errMsg = '尚未填写 OpenAI 兼容接口地址（Base URL），请在「数据设置」补全后再使用 AI 对话纠偏。';
+    return {
+      ok: false,
+      mode: 'error',
+      reply: errMsg,
+      items: cleanItems,
+      totalCalories: prevTotal,
+      summary: '',
+      tips: '',
+      error: errMsg,
+      technicalDetail: `provider=${provider} | missing_base_url`
+    };
+  }
+
+  const normalizedPhoto = photo ? normalizePhotoInput(photo) : { dataUrl: '', base64: '', mimeType: 'image/jpeg' };
+  const promptText = buildChatRefinementPrompt(cleanItems, chatHistory, trimmedMsg);
+
+  try {
+    let parsed;
+    let resolvedModel;
+    let modelSwitchedFrom;
+    let availableModels;
+
+    if (provider === 'gemini') {
+      const healed = await callGeminiWithSelfHealing(
+        { promptText, photo: normalizedPhoto.base64 ? normalizedPhoto : null },
+        aiConfig
+      );
+      parsed = healed.parsed;
+      resolvedModel = healed.resolvedModel;
+      modelSwitchedFrom = healed.modelSwitchedFrom;
+      availableModels = healed.availableModels;
+    } else {
+      const model = String(aiConfig?.model || DEFAULT_OPENAI_MODEL).trim() || DEFAULT_OPENAI_MODEL;
+      parsed = await callOpenAiJsonSingle(
+        { promptText, photo: normalizedPhoto.dataUrl ? normalizedPhoto : null },
+        apiKey,
+        baseUrl,
+        model
+      );
+      resolvedModel = model;
+    }
+
+    const updatedItems = normalizeAiItems(parsed.items);
+    const totalCalories = updatedItems.reduce((sum, it) => sum + it.calories, 0);
+    const delta = totalCalories - prevTotal;
+    const defaultReply = `已按你的说明重新核算，总热量由 ${prevTotal} kcal 调整为 ${totalCalories} kcal（${delta >= 0 ? '+' : ''}${delta} kcal）。`;
+
+    return {
+      ok: true,
+      mode: 'ai',
+      reply: typeof parsed.reply === 'string' && parsed.reply.trim() ? parsed.reply.trim() : defaultReply,
+      items: updatedItems,
+      totalCalories,
+      summary: typeof parsed.summary === 'string' && parsed.summary.trim()
+        ? parsed.summary.trim()
+        : `已结合对话说明更新本餐估算，当前总热量约 ${totalCalories} kcal。`,
+      tips: typeof parsed.tips === 'string' && parsed.tips.trim()
+        ? parsed.tips.trim()
+        : '如果还有份量或做法差异，可以继续对话补充，满意后点击保存即可。',
+      resolvedModel,
+      ...(modelSwitchedFrom ? { modelSwitchedFrom } : {}),
+      ...(availableModels ? { availableModels } : {})
+    };
+  } catch (err) {
+    // If truly offline, attempt honest local rule fallback before failing
+    if (err?.code === 'NETWORK' && !isOnline()) {
+      const localAttempt = refineItemsLocally(cleanItems, trimmedMsg);
+      if (localAttempt.ok) {
+        return localAttempt;
+      }
+      return {
+        ...localAttempt,
+        reply: '当前处于离线状态，无法连接云端 AI；离线规则也暂无法理解这条复杂描述，可恢复联网后重试或直接修改下方数值。',
+        error: '设备处于离线状态'
+      };
+    }
+
+    const attemptedModels = Array.isArray(err?.attemptedModels) ? err.attemptedModels : [];
+    const availableModels = Array.isArray(err?.availableModels) && err.availableModels.length > 0
+      ? err.availableModels
+      : undefined;
+    const errorMessage = formatFriendlyRuntimeError(err, provider, AI_REQUEST_TIMEOUT_MS / 1000);
+    const technicalDetail = buildTechnicalDetail(provider, attemptedModels, err, apiKey);
+
+    return {
+      ok: false,
+      mode: 'error',
+      reply: errorMessage,
+      items: cleanItems,
+      totalCalories: prevTotal,
+      summary: '',
+      tips: '',
+      error: errorMessage,
+      technicalDetail,
+      ...(availableModels ? { availableModels } : {})
     };
   }
 }
@@ -1700,10 +2500,6 @@ export async function testAiConnection(aiConfig = {}) {
     return { ok: false, message: '请先输入 API Key 再测试连接。' };
   }
 
-  if (!isOnline()) {
-    return { ok: false, message: '当前设备处于离线状态，无法测试云端 AI 连接。' };
-  }
-
   if (provider === 'openai_compat' && !baseUrl) {
     return { ok: false, message: '请先填写兼容接口的 Base URL（例如 https://open.bigmodel.cn/api/paas/v4）。' };
   }
@@ -1715,21 +2511,22 @@ export async function testAiConnection(aiConfig = {}) {
       const pingGemini = async (modelName, omitThinkingConfig = false) => {
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(apiKey)}`;
         const generationConfig = { temperature: 0.1, maxOutputTokens: 64 };
-        if (!omitThinkingConfig && isGemini25Model(modelName)) {
+        if (!omitThinkingConfig && isGeminiFlashThinkingModel(modelName)) {
           generationConfig.thinkingConfig = { thinkingBudget: 0 };
         }
         const body = {
           contents: [{ role: 'user', parts: [{ text: '请仅回复：OK' }] }],
           generationConfig
         };
-        const res = await fetchJsonWithTimeout(
+        const res = await fetchWithTransientRetry(
           url,
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(body)
           },
-          TEST_REQUEST_TIMEOUT_MS
+          TEST_REQUEST_TIMEOUT_MS,
+          { retryOnTransient: true }
         );
         if (!res.response.ok && !omitThinkingConfig) {
           const errText = extractApiErrorText(res.json, res.rawText);
@@ -1763,17 +2560,17 @@ export async function testAiConnection(aiConfig = {}) {
       }
 
       const primaryErrText = extractApiErrorText(json, rawText);
-      if (isModelNotFoundError(response.status, primaryErrText)) {
+      if (!isGeminiAuthError(response.status, primaryErrText)) {
         const discovery = await listAvailableModels({ provider: 'gemini', apiKey });
         const availableModels = discovery.ok && discovery.models.length > 0 ? discovery.models : undefined;
-        const candidates = buildGeminiFallbackCandidates(primaryModel, discovery.models).slice(0, 3);
+        const candidates = buildGeminiFallbackCandidates(primaryModel, discovery.models).slice(0, 4);
 
         for (const candidateModel of candidates) {
           const fallback = await pingGemini(candidateModel);
           if (fallback.response.ok) {
             return {
               ok: true,
-              message: `连接成功！原模型 ${primaryModel} 当前不可用，已自动切换为 ${candidateModel} 并验证通过。`,
+              message: `连接成功！原模型 ${primaryModel} 当前受限/不可用，已自动切换为 ${candidateModel} 并验证通过。`,
               resolvedModel: candidateModel,
               modelSwitchedFrom: primaryModel,
               ...(availableModels ? { availableModels } : {})
@@ -1783,7 +2580,7 @@ export async function testAiConnection(aiConfig = {}) {
           rawText = fallback.rawText;
           json = fallback.json;
           const candErr = extractApiErrorText(json, rawText);
-          if (!isModelNotFoundError(response.status, candErr)) {
+          if (isGeminiAuthError(response.status, candErr)) {
             break;
           }
         }
@@ -1812,7 +2609,7 @@ export async function testAiConnection(aiConfig = {}) {
           ]
         : [{ type: 'text', text: '请仅回复：OK' }];
 
-      return fetchJsonWithTimeout(
+      return fetchWithTransientRetry(
         endpoint,
         {
           method: 'POST',
@@ -1827,7 +2624,8 @@ export async function testAiConnection(aiConfig = {}) {
             messages: [{ role: 'user', content }]
           })
         },
-        TEST_REQUEST_TIMEOUT_MS
+        TEST_REQUEST_TIMEOUT_MS,
+        { retryOnTransient: true }
       );
     };
 
